@@ -2122,10 +2122,10 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   piano_mca_allow_cp(1, S.cfg.qc3);
   PianoCpSys &y = S.sys;
   piano_charge_cp_sys(&fLink.cfg, &fLink.in, &fLink.st, &y);
-  // MiPPS-verified Xiaomi 67W compact profile advertises 6100 mA raw (clamped to 5000 mA in standard PDO encoding):
+  // MiPPS-verified Xiaomi 66W/67W compact profiles advertise 6000/6100 mA raw (clamped to 5000 mA in standard PDO encoding):
   // unlock the full 6000 mA SC8541 pump budget only after MiPPS verification and compact-PDO binding.
   const bool mippsVerified6A = gMipps.verified && gMipps.cleared && !gMipps.error && gMippsPdos.bound &&
-                               fMca.pdo_raw_ma[0] == 6100u;
+                               MippsPdoBinding::compactHighCurrent(fMca);
   if (mippsVerified6A && y.src_kind == PIANO_CPS_SRC_PPS && y.apdo_ma < 6000u) y.apdo_ma = 6000u;
   y.now_ms = now;
   if (fLink.st.attached && !S.wasAttached) S.attachSeq++;

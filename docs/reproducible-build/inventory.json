@@ -3451,7 +3451,7 @@
     {
       "path": "drivers/PianoPower/ChargeLink.h",
       "old_sha256": "271ba98545c4228e5547dca9d0493d2603671dc2bfc30f0f3abfecf99420adaf",
-      "new_sha256": "5863f90c0f9b2b335fa9a0a958cfe06ffdb21165d629fd5b7b287d54f03ab9e1",
+      "new_sha256": "e00227fce5ade868d75588d6a6fab30b3310a55b9b4fbd39919a2291e00a6fbc",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3467,7 +3467,7 @@
     {
       "path": "drivers/PianoPower/PianoPower.cpp",
       "old_sha256": "326c6078017dc377f68b40356b7f333772592d2ea8e2fccea60ce419343080f8",
-      "new_sha256": "1bf2ab0027f3d48a267ed363f3e698d7ff1a82cfab758898e49f53268b6c213a",
+      "new_sha256": "a9e8943825260a54d041c02980299926b0bd05c57a69e85cc257881474424f66",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"
@@ -3475,7 +3475,7 @@
     {
       "path": "drivers/PianoPower/tests/pdo_firmware_host.cpp",
       "old_sha256": "9901627c4e22d603be560baa30e6abfc8080b3b81083a5368ade4b4ad16e73df",
-      "new_sha256": "9660eadf331baa36bb6e96a58ed1ab6752585079ed656b8a28d4dc4a8ab98acc",
+      "new_sha256": "04eec13f6598d867ff93be5b153bcb766e9b209cba536859f834103d9096c97a",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"

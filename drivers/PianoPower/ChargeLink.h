@@ -96,14 +96,24 @@ struct MippsPdoBinding {
   static bool slot(const uint32_t p[3], uint32_t lo, uint32_t hi) {
     return p[0] == lo && p[1] == hi && p[2] == 3000;
   }
+  static bool compactShape67w(const PianoMca &m) {
+    return m.pdo[0][0] == 5000 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
+           m.pdo_raw_ma[0] == 6100 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
+           !m.pdo_tail_nonzero;
+  }
+  static bool compactShape66w(const PianoMca &m) {
+    return m.pdo[0][0] == 3600 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
+           m.pdo_raw_ma[0] == 6000 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
+           !m.pdo_tail_nonzero;
+  }
+  static bool compactHighCurrent(const PianoMca &m) {
+    return compactShape67w(m) || compactShape66w(m);
+  }
   static bool compactShape(const PianoMca &m) {
     return m.abi_guarded && m.abi == PIANO_MCA_ABI_OS4 && m.pdo_fmt == PIANO_MCA_PDO_FMT_12B_TRIPLET &&
            piano_mca_has(&m, McaPdos) && m.pdos == 3 && m.value[McaPdos] == 3 &&
            slot(m.pdo[1], 5000, 5000) && slot(m.pdo[2], 9000, 9000) &&
-           (slot(m.pdo[0], 5000, 11000) ||
-            (m.pdo[0][0] == 5000 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
-             m.pdo_raw_ma[0] == 6100 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
-             !m.pdo_tail_nonzero));
+           (slot(m.pdo[0], 5000, 11000) || compactHighCurrent(m));
   }
   static bool compact(const PianoMca &m) {
     return compactShape(m) &&
@@ -168,6 +178,13 @@ struct MippsPdoBinding {
     return pdo1 != 0 && piano_contract_decode(&pdo1, 1, rdo, &d) &&
            d.protocol == PIANO_CONTRACT_FIXED && d.object == 1 && d.mv == 5000;
   }
+  static bool pps5vObj6Rdo(const PianoMca &m, uint32_t rdo) {
+    const uint32_t apdo = piano_contract_firmware_pdo_word(m.pdo[0][0], m.pdo[0][1], m.pdo[0][2]);
+    const uint16_t rawMa = compactHighCurrent(m) ? (uint16_t)m.pdo_raw_ma[0] : 0u;
+    PianoContractDecoded d{};
+    return apdo != 0 && piano_contract_compact_decode(apdo, rawMa, rdo, 6u, &d) &&
+           d.protocol == PIANO_CONTRACT_PPS && d.object == 6 && d.mv == 5000;
+  }
   bool offer(const PianoMca &m, PianoChargeContract &c, uint32_t seq, uint64_t now, bool verified) {
     if (!link || link != m.links || attach != seq) { *this = MippsPdoBinding{}; return false; }
     const bool match = verified && compact(m) && c.pdo_fallback && !(c.features & 16u) &&
@@ -183,11 +200,12 @@ struct MippsPdoBinding {
       return false;
     }
     if (!bound) {
-      // Initial binding at the measured 5 V bus: accept either the OS4
-      // vendor bootstrap RDO (object 7) or a valid vSafe5V Fixed RDO (object 1
-      // matching m.pdo[1], which OS4 keeps on hot-replug after MiPPS succeeds).
+      // Initial binding at the measured 5 V bus: accept the OS4 vendor bootstrap
+      // RDO (object 7), a valid vSafe5V Fixed RDO (object 1 matching m.pdo[1]),
+      // or a verified 6.0 A (3.6-11 V) adapter's 5 V PPS RDO on object 6 (e.g. 0x6301f460).
+      const bool obj6Boot = compactShape66w(m) && pps5vObj6Rdo(m, c.rdo);
       if (!match || !piano_contract_status_fresh(&c, now) || c.connector_event || !initial ||
-          (c.rdo != initial && !fixed5vRdo(m, c.rdo)) ||
+          (c.rdo != initial && !fixed5vRdo(m, c.rdo) && !obj6Boot) ||
           m.value[McaBusVoltage] < 4500000 || m.value[McaBusVoltage] > 5500000) return false;
       bootstrap = initial; boundMs = now; bound = true;
     }
@@ -204,7 +222,7 @@ struct MippsPdoBinding {
       if (buck9 || cpPps) {
         observedNine = true;
         // History of an actual full RDO (>= 2500 mA on object #6), never an authorization to draw it.
-        if ((buck9 && c.rdo == 0x63038432u && c.ma == 2500) || (cpPps && m.pdo_raw_ma[0] == 6100u))
+        if ((buck9 && c.rdo == 0x63038432u && c.ma == 2500) || (cpPps && compactHighCurrent(m)))
           observedFull = true;
       }
     }
@@ -212,7 +230,7 @@ struct MippsPdoBinding {
     uint32_t list[7][3]; sparse(m, list);
     piano_contract_offer_pdos(&c, list, 7, 1);
     c.compact_pps = 1;
-    c.compact_pps_max_ma = (m.pdo_raw_ma[0] == 6100u && verified) ? 6100u : 0u;
+    c.compact_pps_max_ma = (compactHighCurrent(m) && verified) ? (uint16_t)m.pdo_raw_ma[0] : 0u;
     return true;
   }
 };
@@ -439,13 +457,15 @@ class ChargeLink {
                   piano_contract_firmware_pdo_word(lo, hi, ma))) continue;
             if (matches && ma > x.pps9_ma) {
               // Keep the requested object check: only #6 is evidenced at 9 V.
+              const bool highRaw = MippsPdoBinding::compactHighCurrent(m);
               x.pps9_ma = compact && ma > 2500 ? 2500 : ma;
               x.pps9_object = compact ? 6 : uint8_t(i + 1);
               x.compact_full_history = compact && v.compactFullSeen && !c.connector_event && !c.offer_misses &&
-                  m.pdo_raw_ma[0] == 6100 && c.mv == 9000 && i == 5 &&
+                  highRaw && c.mv == 9000 && i == 5 &&
                   ((c.rdo == 0x63038420u && c.ma == 1600) || (c.rdo == 0x63038432u && c.ma == 2500));
-              x.compact_sampling = compact && v.compactSampling && i == 6 && c.mv == 5000 &&
-                                   c.rdo == 0x7301f441u && !c.connector_event;
+              x.compact_sampling = compact && v.compactSampling && !c.connector_event && c.mv == 5000 &&
+                  ((i == 6 && c.rdo == 0x7301f441u) ||
+                   (i == 5 && MippsPdoBinding::compactShape66w(m) && MippsPdoBinding::pps5vObj6Rdo(m, c.rdo)));
             }
           }
         }
@@ -453,10 +473,11 @@ class ChargeLink {
       // After a thermal withdrawal or SC8541 handback, the selected fixed contract has only
       // object #1. Reconsider the observed PPS object as a candidate only, after cooling,
       // with the same live firmware offer and its latch. Also allow initial 5 V 3 A Fixed
-      // hot-replug RDO (0x1304b12c, c.ma == 3000) on verified 6.1 A MiPPS compact lists.
+      // hot-replug RDO (0x1304b12c, c.ma == 3000) on verified 6.0/6.1 A MiPPS compact lists.
       // Do not change the current fixed contract or create a second APDO.
+      const bool highRaw = MippsPdoBinding::compactHighCurrent(m);
       const bool compactHotReplug5v = !v.compactNineSeen && c.ma == 3000 &&
-          m.pdo_raw_ma[0] == 6100 && MippsPdoBinding::fixed5vRdo(m, c.rdo);
+          highRaw && MippsPdoBinding::fixed5vRdo(m, c.rdo);
       const bool compactReturn5v = v.compactNineSeen &&
           ((c.rdo == 0x130280a0u && c.ma == 1600) || MippsPdoBinding::fixed5vRdo(m, c.rdo));
       if (fixed5 && v.compactPps && (compactReturn5v || compactHotReplug5v) && c.compact_pps && !c.connector_event &&
@@ -468,15 +489,15 @@ class ChargeLink {
           (m.value[McaBusVoltage] <= 5500000 || (v.compactAwaiting && m.value[McaBusVoltage] <= 9600000)) &&
           has(McaPdState) && m.value[McaPdState] == 2 && has(McaVerify) && !m.value[McaVerify] &&
           has(McaType) && m.value[McaType] == PIANO_MCA_TYPE_PD_PPS &&
-          c.offer_pdo[6][0] == 5000 && c.offer_pdo[6][1] == 11000 && c.offer_pdo[6][2] == m.pdo[0][2] &&
+          c.offer_pdo[6][0] == m.pdo[0][0] && c.offer_pdo[6][1] == 11000 && c.offer_pdo[6][2] == m.pdo[0][2] &&
           v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION && v.skin->virtual_valid &&
           v.skin->virtual_milli_c >= 0 && (v.skin->virtual_milli_c < (thermalHigh ? 44000 : 40000) ||
-            (v.compactReduced && v.compactFullSeen && m.pdo_raw_ma[0] == 6100 &&
+            (v.compactReduced && v.compactFullSeen && highRaw &&
              v.skin->virtual_milli_c < (thermalHigh ? 47000 : 44000)))) {
         // Only nominate the full buck budget after the same cable has held
-        // an object #6 full RDO (or on fresh verified 6.1 A 5 V 3 A hot-replug).
+        // an object #6 full RDO (or on fresh verified 6.0/6.1 A 5 V 3 A hot-replug).
         // Policy still checks the live thermal cap, current barrier and new contract.
-        x.pps9_ma = !v.compactReduced && (v.compactFullSeen || compactHotReplug5v) && m.pdo_raw_ma[0] == 6100 ? 2500 : 1600;
+        x.pps9_ma = !v.compactReduced && (v.compactFullSeen || compactHotReplug5v) && highRaw ? 2500 : 1600;
         x.pps9_object = 6;
       }
       if (fixed5 && has(McaPdState) &&

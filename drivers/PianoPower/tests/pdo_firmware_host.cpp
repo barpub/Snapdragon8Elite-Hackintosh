@@ -75,7 +75,7 @@ struct Bench {
     put(McaBusVoltage, int32_t(bus * 1000)); put(McaBusCurrent, int32_t(icl * 1000));
     put(McaType, pd ? type : PIANO_CHG_T_SDP); put(McaIcl, int32_t(icl)); put(McaChargeEnable, int32_t(enable));
     if (fwN == 3 && fw[0][2] == 5000 && fw[0][1] == 11000) {
-      put(McaPdVerified, 1); m.pdo_raw_ma[0] = 6100; m.pdo_raw_ma[1] = m.pdo_raw_ma[2] = 3000;
+      put(McaPdVerified, 1); m.pdo_raw_ma[0] = (fw[0][0] == 3600) ? 6000 : 6100; m.pdo_raw_ma[1] = m.pdo_raw_ma[2] = 3000;
     }
     put(McaTermVolt, 5200); put(McaVerify, verify); put(McaTbat, 30); put(McaPdState, fwReady && pd ? 2 : 1); put(McaLpd, 0);
     if (mcaPdos && pd) {
@@ -1041,11 +1041,63 @@ static void relinkVerification() {
   CHECK(b.binding.needsRelinkReset(replug));
 }
 
+static void compactOs4Pps66wObj6() {
+  // Live Xiaomi MiPPS adapter 0xA475 capture on OS4 ADSP:
+  // McaPDO1 = {3600, 11000, 5000} (raw 6000 mA), McaPDO2 = {5000, 5000, 3000}, McaPDO3 = {9000, 9000, 3000},
+  // initial 5 V PPS bootstrap RDO = 0x6301f460 (object #6, 5000 mV @ 4800 mA).
+  Bench b(true, 2, true);
+  piano_mca_set_abi(&b.m, PIANO_MCA_ABI_OS4, PIANO_MCA_PDO_FMT_12B_TRIPLET);
+  b.mcaPdos = true; b.fwN = 2; b.fw[1][2] = 3000; b.mippsPending = true;
+  b.skin.version = PIANO_SKIN_TEMPS_VERSION; b.skin.virtual_valid = 1; b.skin.virtual_milli_c = 30000;
+  b.link.cfg.hv_caps = 1;
+  piano_mca_allow_fast(&b.m, 1, 0);
+  for (unsigned i = 0; i < 4; ++i) b.tick();
+  b.binding.begin(b.m, b.contract, 1, b.now);
+  CHECK(b.binding.link == 1 && !b.binding.bound && !b.voltageRequests);
+
+  b.mippsPending = false; b.type = PIANO_CHG_T_PPS;
+  b.fwN = 3;
+  b.fw[0][0] = 3600; b.fw[0][1] = 11000; b.fw[0][2] = 5000;
+  b.fw[1][0] = 5000; b.fw[1][1] = 5000;  b.fw[1][2] = 3000;
+  b.fw[2][0] = 9000; b.fw[2][1] = 9000;  b.fw[2][2] = 3000;
+  b.rdo = 0x6301f460u;
+  b.tick();
+  CHECK(!b.contract.valid && !b.voltageRequests);
+
+  // Negative controls: unverified, mismatched raw current, non-5V obj6 RDO, wrong object must be rejected.
+  for (unsigned i = 0; i < 5; ++i) {
+    auto m = b.m; auto c = b.contract; auto map = b.binding;
+    if (i == 0) m.value[McaPdVerified] = 0;
+    if (i == 1) m.pdo_raw_ma[0] = 5900;
+    if (i == 2) m.pdo_tail_nonzero = 1;
+    if (i == 3) c.rdo = 0x63038432u; // 9 V obj #6 at 5 V bus must not bootstrap
+    if (i == 4) c.rdo = 0x5301f460u; // object #5 is not valid
+    CHECK(!map.offer(m, c, 1, b.now, true) && !map.bound);
+  }
+
+  CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true));
+  CHECK(b.contract.compact_pps == 1 && b.contract.compact_pps_max_ma == 6000u);
+  b.observe(); b.fill();
+  CHECK(b.contract.valid && b.contract.protocol == PIANO_CONTRACT_PPS &&
+        b.contract.object == 6 && b.contract.mv == 5000 && b.contract.ma == 4800 &&
+        b.contract.source_ma == 6000);
+  CHECK(b.link.in.pps9_object == 6 && b.link.in.pps9_ma == 2500);
+
+  // SC8541 charge-pump PPS RDO on object #6 (8840 mV @ 5000 mA) decodes cleanly up to 6000 mA.
+  Bench cp = b;
+  cp.rdo = (6u << 28) | ((8840u / 20u) << 9) | (5000u / 50u);
+  cp.observe();
+  CHECK(cp.contract.valid && cp.contract.protocol == PIANO_CONTRACT_PPS &&
+        cp.contract.object == 6 && cp.contract.mv == 8840 && cp.contract.ma == 5000 &&
+        cp.contract.source_ma == 6000);
+}
+
 int main() {
   compactOs4Pps(false);
   compactOs4Pps(true);
   compactOs4Pps(true, true);
   compactOs4Pps(false, true);
+  compactOs4Pps66wObj6();
   relinkVerification();
   ladderOrder();
   pcUsbFixed5vEmptyMcaList();
