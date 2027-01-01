@@ -58,7 +58,7 @@ jobs:
           python3 tooling/k27/check-native-kexts.py "$PWD" "$PWD/out/k27/kext/PianoPenCharger.json"
 
   macos-focus-pen-userland:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
         with:
@@ -187,6 +187,7 @@ jobs:
 
       - name: Compile arm64e PianoPenCharger kext & check kernel symbol imports
         run: |
+          export CC=clang CXX=clang++
           export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
           export PIANO_K27_TREE="$UNIXNU_RESEARCH/k27-tree"
           export K27_KERNEL="$PIANO_K27_TREE/out/k27/kernel-k27-0059-native.macho"

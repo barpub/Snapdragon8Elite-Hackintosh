@@ -1,38 +1,60 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoPenDaemon: zero-idle-overhead macOS companion daemon for Xiaomi Focus Pen
-// & Xiaomi Smart Pen on Xiaomi Pad 8 Pro (piano, SM8750).
+// (M80p), Xiaomi Focus Pen Pro (P81c), and Xiaomi Smart Pen on Xiaomi Pad 8 Pro.
 //
-// Bridges PianoPenCharger (IOKit SC96231 + Hall driver) <-> macOS CoreBluetooth /
-// IOBluetooth <-> org.piano.pen UserDefaults (consumed by PianoPencilBanner):
-//   - Watches IORegistry "PianoPenCharger" via IONotificationPort +
-//     IOServiceAddInterestNotification (event-driven, 0.0% idle CPU).
-//   - On magnetic attach / RTX_INT_TX_BLE_CONNECT (PenMAC + BleConnectSeq),
-//     triggers bounded, rate-limited Bluetooth auto-connect / pairing to the
-//     exact 6-byte PenMAC read over Qi from SC96231 (0x200001de..01e3).
-//   - Subscribes to standard BLE Battery Service (0x180F / 0x2A19) notifications
-//     and Device Information (0x180A) without continuous background scanning.
-//   - Publishes org.piano.pen UserDefaults (Name, MAC, SOC, Connected, Attached,
-//     Charging, Firmware, UpdatedAt) for instant HUD display even when undocked.
-//   - Provides --status and --dump-gatt diagnostics for live M80p HOGP capture.
+// Factory-verified protocols (extracted from stock HyperOS OS4.0.5.0.XPYCNXM
+// sc96231_tx.ko, mca_wireless_revchg.ko, and BluetoothExtension.apk
+// MiuiBleOobHelperService):
+//   - IOKit PianoPenCharger watcher (IONotificationPort + IOServiceAddInterestNotification,
+//     0.0% idle CPU when detached; zero continuous BLE scanning).
+//   - Magnetic auto-connect/pair using exact 6-byte PenMAC read over Qi from SC96231
+//     (0x200001de..01e3) on attach / RTX_INT_TX_BLE_CONNECT.
+//   - Xiaomi MiPP GATT Service:
+//       Service:     0000FE10-AA6C-462A-964A-7F2ED5B3E512
+//       Write:       0000FE11-AA6C-462A-964A-7F2ED5B3E512
+//       Read/Notify: 0000FE12-AA6C-462A-964A-7F2ED5B3E512
+//     Handles wake/sleep sync (0x56, 0x61), Hall dock state sync (0x51),
+//     charger state query/notify (0x54/0xD4/0x55), pen feature query (0x01/0x81),
+//     disconnect/error ACK (0x58->D8 00, 0x5D->DD 00), and gesture notifications
+//     (double-tap 0xDF, slide 0xE3, pinch 0xDC).
+//   - Standard BLE Battery (0x180F/0x2A19) + Device Info (0x180A/0x2A28, 0x2A50).
+//   - Pure IOKit system sleep/wake (IORegisterForSystemPower, zero AppKit/GPU cost).
 
 #import <Foundation/Foundation.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <IOBluetooth/IOBluetooth.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOMessage.h>
-#import <IOKit/ps/IOPowerSources.h>
-#import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <signal.h>
 
 static NSString *const kPenDefaultsDomain = @"org.piano.pen";
 static NSString *const kChargerServiceName = @"PianoPenCharger";
+static NSString *const kGestureNotificationName = @"org.piano.pen.gesture";
 
+// Standard BLE Services & Characteristics
 static CBUUID *kBatteryServiceUUID;
 static CBUUID *kBatteryLevelCharUUID;
 static CBUUID *kDeviceInfoServiceUUID;
 static CBUUID *kModelNumberCharUUID;
 static CBUUID *kFirmwareRevCharUUID;
+static CBUUID *kPnpIdCharUUID;
 static CBUUID *kHidServiceUUID;
+
+// Factory-verified Xiaomi MiPP (Xiaomi Pen Protocol) GATT UUIDs
+static CBUUID *kMiPPServiceUUID;
+static CBUUID *kMiPPWriteCharUUID;
+static CBUUID *kMiPPReadNotifyCharUUID;
+
+// Verified MiPP command frames (from MiuiBleOobHelperService.<clinit>)
+static const uint8_t kCmdReadPenFeature[]   = {0x01, 0x00};
+static const uint8_t kCmdReadChargerState[] = {0x54, 0x00};
+static const uint8_t kCmdForceSleepEnter[]  = {0x56, 0x01, 0x01};
+static const uint8_t kCmdForceSleepExit[]   = {0x56, 0x01, 0x00};
+static const uint8_t kCmdPadScreenOn[]      = {0x61, 0x01, 0x01};
+static const uint8_t kCmdPadScreenOff[]     = {0x61, 0x01, 0x00};
+static const uint8_t kRespDisconnectAck[]   = {0xD8, 0x00};
+static const uint8_t kRespErrorAck[]        = {0xDD, 0x00};
 
 static volatile sig_atomic_t gShouldExit = 0;
 
@@ -45,16 +67,25 @@ static void handleSignal(int sig) {
 static BOOL isXiaomiStylusName(NSString *name) {
     if (!name || name.length == 0) return NO;
     NSString *lower = name.lowercaseString;
+    // Exact official STYLUS_NAME list from MiuiBleOobHelperService + Chinese variants
     NSArray<NSString *> *keywords = @[
+        @"xiaomi focus pen pro",
         @"xiaomi focus pen",
-        @"focus pen",
         @"xiaomi smart pen",
+        @"xiaomi active pen",
+        @"swd lux pen",
+        @"n83c pen",
+        @"poco focus pen",
+        @"poco smart pen",
+        @"redmi smart pen",
+        @"focus pen",
         @"smart pen",
         @"xiaomi stylus",
         @"mi stylus",
         @"小米焦点触控笔",
         @"小米灵感触控笔",
         @"m80p",
+        @"p81c",
     ];
     for (NSString *kw in keywords) {
         if ([lower containsString:kw]) return YES;
@@ -65,8 +96,16 @@ static BOOL isXiaomiStylusName(NSString *name) {
 static NSString *normalizeMac(NSString *raw) {
     if (!raw || raw.length == 0) return nil;
     NSString *upper = [[raw stringByReplacingOccurrencesOfString:@"-" withString:@":"] uppercaseString];
-    if (upper.length == 17) return upper;
-    return nil;
+    return upper.length == 17 ? upper : nil;
+}
+
+static NSString *hexString(NSData *data) {
+    const uint8_t *b = data.bytes;
+    NSMutableString *s = [NSMutableString stringWithCapacity:data.length * 3];
+    for (NSUInteger i = 0; i < data.length; ++i) {
+        [s appendFormat:(i + 1 < data.length) ? @"%02X " : @"%02X", b[i]];
+    }
+    return s;
 }
 
 @interface PianoPenSnapshot : NSObject
@@ -109,9 +148,13 @@ static PianoPenSnapshot *readChargerSnapshot(io_service_t svc) {
 @interface PianoPenDaemon : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
 @property (nonatomic, strong) CBCentralManager *central;
 @property (nonatomic, strong, nullable) CBPeripheral *penPeripheral;
+@property (nonatomic, strong, nullable) CBCharacteristic *mippWriteChar;
+@property (nonatomic, strong, nullable) CBCharacteristic *mippNotifyChar;
 @property (nonatomic, assign) BOOL dumpGattMode;
 @property (nonatomic, assign) BOOL verbose;
 @property (nonatomic, assign) BOOL bleConnected;
+@property (nonatomic, assign) BOOL mippReady;
+@property (nonatomic, assign) BOOL mippCharging;
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, strong, nullable) dispatch_source_t scanTimeoutTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t chargerPollFallback;
@@ -120,10 +163,19 @@ static PianoPenSnapshot *readChargerSnapshot(io_service_t svc) {
 @property (nonatomic, assign) io_object_t interestNotif;
 @property (nonatomic, assign) io_service_t chargerService;
 
+// IOKit system sleep/wake notification handles
+@property (nonatomic, assign) io_connect_t rootPowerDomain;
+@property (nonatomic, assign) IONotificationPortRef powerNotifyPort;
+@property (nonatomic, assign) io_object_t powerNotifier;
+
 // Cached state
 @property (nonatomic, copy, nullable) NSString *targetMac;
 @property (nonatomic, copy) NSString *penName;
 @property (nonatomic, copy, nullable) NSString *firmwareRev;
+@property (nonatomic, copy, nullable) NSString *lastGesture;
+@property (nonatomic, assign) NSUInteger gestureSeq;
+@property (nonatomic, assign) uint16_t pnpVid;
+@property (nonatomic, assign) uint16_t pnpPid;
 @property (nonatomic, assign) NSInteger bleSoc;
 @property (nonatomic, assign) NSInteger lastPublishedSoc;
 @property (nonatomic, assign) NSUInteger lastBleConnectSeq;
@@ -134,6 +186,8 @@ static PianoPenSnapshot *readChargerSnapshot(io_service_t svc) {
 - (void)stop;
 - (void)handleChargerUpdated;
 - (void)attachChargerService:(io_service_t)svc;
+- (void)handleSystemSleep;
+- (void)handleSystemWake;
 @end
 
 static void onChargerInterest(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
@@ -162,6 +216,25 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
     while ((svc = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
         [daemon attachChargerService:svc];
         IOObjectRelease(svc);
+    }
+}
+
+static void onSystemPowerEvent(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
+    (void)service;
+    PianoPenDaemon *daemon = (__bridge PianoPenDaemon *)refcon;
+    switch (messageType) {
+        case kIOMessageCanSystemSleep:
+            IOAllowPowerChange(daemon.rootPowerDomain, (long)messageArgument);
+            break;
+        case kIOMessageSystemWillSleep:
+            [daemon handleSystemSleep];
+            IOAllowPowerChange(daemon.rootPowerDomain, (long)messageArgument);
+            break;
+        case kIOMessageSystemHasPoweredOn:
+            [daemon handleSystemWake];
+            break;
+        default:
+            break;
     }
 }
 
@@ -213,7 +286,16 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
         }
     }
 
-    // Also inspect already-paired Bluetooth devices once at startup (zero scanning).
+    // Subscribe to system sleep/wake via pure IOKit (zero AppKit overhead).
+    self.rootPowerDomain = IORegisterForSystemPower((__bridge void *)self, &_powerNotifyPort,
+                                                    onSystemPowerEvent, &_powerNotifier);
+    if (self.rootPowerDomain != IO_OBJECT_NULL && self.powerNotifyPort != NULL) {
+        CFRunLoopAddSource(CFRunLoopGetMain(),
+                           IONotificationPortGetRunLoopSource(self.powerNotifyPort),
+                           kCFRunLoopDefaultMode);
+    }
+
+    // Inspect already-paired Bluetooth devices once at startup (zero radio scan).
     [self syncFromIOBluetoothPairedDevices];
     [self publishUserDefaults];
 }
@@ -223,6 +305,18 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
     if (self.chargerPollFallback) {
         dispatch_source_cancel(self.chargerPollFallback);
         self.chargerPollFallback = nil;
+    }
+    if (self.powerNotifier != IO_OBJECT_NULL) {
+        IODeregisterForSystemPower(&_powerNotifier);
+        self.powerNotifier = IO_OBJECT_NULL;
+    }
+    if (self.powerNotifyPort != NULL) {
+        IONotificationPortDestroy(self.powerNotifyPort);
+        self.powerNotifyPort = NULL;
+    }
+    if (self.rootPowerDomain != IO_OBJECT_NULL) {
+        IOServiceClose(self.rootPowerDomain);
+        self.rootPowerDomain = IO_OBJECT_NULL;
     }
     if (self.interestNotif != IO_OBJECT_NULL) {
         IOObjectRelease(self.interestNotif);
@@ -264,8 +358,7 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
 }
 
 - (void)updateActivePollTimer:(BOOL)needActiveWatch {
-    // Only run a low-frequency 2.5 s check while the pen is physically docked
-    // (to pick up IORegistry property updates that do not emit kIOGeneralInterest).
+    // Only run a low-frequency 2.5 s check while the pen is physically docked.
     // When detached, cancel the timer completely for 0.0% idle CPU.
     if (needActiveWatch) {
         if (self.chargerPollFallback) return;
@@ -286,6 +379,7 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
 
 - (void)handleChargerUpdated {
     PianoPenSnapshot *snap = readChargerSnapshot(self.chargerService);
+    const BOOL attachChanged = (snap.attached != self.lastCharger.attached);
     const BOOL newlyAttached = snap.attached && !self.lastCharger.attached;
     const BOOL seqAdvanced = (snap.bleConnectSeq > self.lastBleConnectSeq);
     self.lastCharger = snap;
@@ -293,6 +387,14 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
 
     if (snap.penMac.length == 17) {
         self.targetMac = snap.penMac;
+    }
+
+    if (attachChanged && self.mippReady) {
+        [self sendMiPPHallState:snap.attached];
+        if (!snap.attached) {
+            // Wake pen immediately when lifted off the magnetic dock.
+            [self sendMiPPBytes:kCmdForceSleepExit length:sizeof(kCmdForceSleepExit) label:@"FORCE_SLEEP_EXIT"];
+        }
     }
 
     if (seqAdvanced) {
@@ -309,6 +411,116 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
 }
 
 // -----------------------------------------------------------------------------
+// Xiaomi MiPP (0000FE10) GATT Command Helpers
+// -----------------------------------------------------------------------------
+- (void)sendMiPPBytes:(const uint8_t *)bytes length:(NSUInteger)len label:(NSString *)label {
+    if (!self.penPeripheral || !self.mippWriteChar || !self.bleConnected) return;
+    NSData *payload = [NSData dataWithBytes:bytes length:len];
+    CBCharacteristicWriteType wtype = (self.mippWriteChar.properties & CBCharacteristicPropertyWriteWithoutResponse)
+        ? CBCharacteristicWriteWithoutResponse
+        : CBCharacteristicWriteWithResponse;
+    [self.penPeripheral writeValue:payload forCharacteristic:self.mippWriteChar type:wtype];
+    if (self.verbose) {
+        [self log:@"MiPP TX %@: [%@]", label, hexString(payload)];
+    }
+}
+
+- (void)sendMiPPHallState:(BOOL)attached {
+    const uint8_t cmd[3] = {0x51, 0x01, attached ? 0x01 : 0x00};
+    [self sendMiPPBytes:cmd length:sizeof(cmd) label:attached ? @"SET_HALL(attached)" : @"SET_HALL(detached)"];
+}
+
+- (void)runMiPPInitHandshake {
+    if (!self.mippReady) return;
+    [self sendMiPPBytes:kCmdForceSleepExit length:sizeof(kCmdForceSleepExit) label:@"FORCE_SLEEP_EXIT"];
+    [self sendMiPPBytes:kCmdPadScreenOn length:sizeof(kCmdPadScreenOn) label:@"PAD_SCREEN_ON"];
+    [self sendMiPPHallState:self.lastCharger.attached];
+    [self sendMiPPBytes:kCmdReadPenFeature length:sizeof(kCmdReadPenFeature) label:@"READ_PEN_FEATURE"];
+    [self sendMiPPBytes:kCmdReadChargerState length:sizeof(kCmdReadChargerState) label:@"READ_CHARGER_STATE"];
+}
+
+- (void)handleSystemSleep {
+    if (self.mippReady) {
+        [self sendMiPPBytes:kCmdPadScreenOff length:sizeof(kCmdPadScreenOff) label:@"PAD_SCREEN_OFF"];
+        [self sendMiPPBytes:kCmdForceSleepEnter length:sizeof(kCmdForceSleepEnter) label:@"FORCE_SLEEP_ENTER"];
+    }
+    [self stopBoundedScan];
+}
+
+- (void)handleSystemWake {
+    if (self.mippReady) {
+        [self sendMiPPBytes:kCmdForceSleepExit length:sizeof(kCmdForceSleepExit) label:@"FORCE_SLEEP_EXIT"];
+        [self sendMiPPBytes:kCmdPadScreenOn length:sizeof(kCmdPadScreenOn) label:@"PAD_SCREEN_ON"];
+        [self sendMiPPBytes:kCmdReadChargerState length:sizeof(kCmdReadChargerState) label:@"READ_CHARGER_STATE"];
+    }
+}
+
+- (void)handleMiPPNotify:(NSData *)value {
+    if (value.length < 1) return;
+    const uint8_t *b = value.bytes;
+    const uint8_t op = b[0];
+    if (self.verbose) {
+        [self log:@"MiPP RX: [%@]", hexString(value)];
+    }
+
+    switch (op) {
+        case 0x55: // CHARGER_STATE_CHANGE
+        case 0xD4: // READ_CHARGER_STATE_RESPONSE
+            if (value.length >= 3) {
+                self.mippCharging = (b[2] != 0);
+                [self publishUserDefaults];
+            }
+            break;
+
+        case 0x58: // NOTIFY_TO_DISCONNECT
+            [self sendMiPPBytes:kRespDisconnectAck length:sizeof(kRespDisconnectAck) label:@"DISCONNECT_ACK"];
+            break;
+
+        case 0x5D: // STYLUS_ERROR_REPORT
+            [self sendMiPPBytes:kRespErrorAck length:sizeof(kRespErrorAck) label:@"ERROR_REPORT_ACK"];
+            break;
+
+        case 0xDF: // STYLUS_DOUBLE_TAP_REPORT
+            [self emitGesture:@"double-tap" payload:value];
+            break;
+
+        case 0xE3: // STYLUS_SLIDE_REPORT
+            [self emitGesture:@"slide" payload:value];
+            break;
+
+        case 0xDC: // STYLUS_PINCH_PRESSURE_REPORT
+            [self emitGesture:@"pinch" payload:value];
+            break;
+
+        case 0x81: // READ_PEN_FEATURE_RESPONSE
+            [self log:@"MiPP pen features: [%@]", hexString(value)];
+            break;
+
+        default:
+            break;
+    }
+}
+
+- (void)emitGesture:(NSString *)gesture payload:(NSData *)payload {
+    self.lastGesture = gesture;
+    self.gestureSeq += 1;
+    if (self.verbose) {
+        [self log:@"stylus gesture=%@ seq=%lu raw=[%@]",
+             gesture, (unsigned long)self.gestureSeq, hexString(payload)];
+    }
+    NSDictionary *info = @{
+        @"gesture": gesture,
+        @"seq": @(self.gestureSeq),
+        @"hex": hexString(payload),
+    };
+    [[NSDistributedNotificationCenter defaultCenter] postNotificationName:kGestureNotificationName
+                                                                   object:gesture
+                                                                 userInfo:info
+                                                       deliverImmediately:YES];
+    [self publishUserDefaults];
+}
+
+// -----------------------------------------------------------------------------
 // Bounded, rate-limited Bluetooth connect / auto-pair (zero continuous scan)
 // -----------------------------------------------------------------------------
 - (void)requestMagneticConnect {
@@ -316,7 +528,6 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
     if (now - self.lastConnectAttempt < 5.0) return;
     self.lastConnectAttempt = now;
 
-    // 1. Direct IOBluetooth classic/BLE-paired device connect by exact SC96231 MAC.
     if (self.targetMac.length == 17) {
         IOBluetoothDevice *dev = [IOBluetoothDevice deviceWithAddressString:self.targetMac];
         if (dev) {
@@ -333,8 +544,6 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
         }
     }
 
-    // 2. Also attempt CoreBluetooth retrieveConnectedPeripherals (zero radio cost)
-    //    and a bounded 12 s targeted scan if still not connected.
     [self tryCoreBluetoothReconnect:YES];
 }
 
@@ -357,9 +566,9 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
 - (void)tryCoreBluetoothReconnect:(BOOL)allowBoundedScan {
     if (self.central.state != CBManagerStatePoweredOn) return;
 
-    // Check already-connected HID / Battery peripherals first (zero scan cost).
+    // Zero-radio-cost lookup of already-connected MiPP / HID / Battery peripherals.
     NSArray<CBPeripheral *> *connected = [self.central retrieveConnectedPeripheralsWithServices:@[
-        kHidServiceUUID, kBatteryServiceUUID
+        kMiPPServiceUUID, kHidServiceUUID, kBatteryServiceUUID
     ]];
     for (CBPeripheral *p in connected) {
         if (isXiaomiStylusName(p.name)) {
@@ -377,7 +586,7 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
     if (self.central.state != CBManagerStatePoweredOn || self.scanning) return;
     self.scanning = YES;
     [self log:@"starting bounded BLE discovery (%.0fs max)", durationSec];
-    [self.central scanForPeripheralsWithServices:@[kHidServiceUUID, kBatteryServiceUUID]
+    [self.central scanForPeripheralsWithServices:@[kMiPPServiceUUID, kHidServiceUUID, kBatteryServiceUUID]
                                          options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @NO}];
 
     dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -410,6 +619,9 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
 - (void)connectPeripheral:(CBPeripheral *)p {
     [self stopBoundedScan];
     self.penPeripheral = p;
+    self.mippWriteChar = nil;
+    self.mippNotifyChar = nil;
+    self.mippReady = NO;
     p.delegate = self;
     if (p.name.length > 0) self.penName = p.name;
     [self log:@"connecting CoreBluetooth peripheral: %@ (%@)", p.name ?: @"unknown", p.identifier.UUIDString];
@@ -425,6 +637,7 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
     } else if (central.state == CBManagerStatePoweredOff) {
         [self stopBoundedScan];
         self.bleConnected = NO;
+        self.mippReady = NO;
         [self publishUserDefaults];
     }
 }
@@ -449,7 +662,7 @@ static void onChargerMatched(void *refcon, io_iterator_t iterator) {
     if (self.dumpGattMode) {
         [peripheral discoverServices:nil];
     } else {
-        [peripheral discoverServices:@[kBatteryServiceUUID, kDeviceInfoServiceUUID, kHidServiceUUID]];
+        [peripheral discoverServices:@[kMiPPServiceUUID, kBatteryServiceUUID, kDeviceInfoServiceUUID, kHidServiceUUID]];
     }
     [self publishUserDefaults];
 }
@@ -460,6 +673,10 @@ didDisconnectPeripheral:(CBPeripheral *)peripheral
     (void)central;
     (void)peripheral;
     self.bleConnected = NO;
+    self.mippReady = NO;
+    self.mippWriteChar = nil;
+    self.mippNotifyChar = nil;
+    self.mippCharging = NO;
     [self log:@"disconnected (%@)", error ? error.localizedDescription : @"clean"];
     [self publishUserDefaults];
 }
@@ -470,10 +687,12 @@ didDisconnectPeripheral:(CBPeripheral *)peripheral
         if (self.dumpGattMode) {
             printf("GATT Service: %s\n", svc.UUID.UUIDString.UTF8String);
             [peripheral discoverCharacteristics:nil forService:svc];
+        } else if ([svc.UUID isEqual:kMiPPServiceUUID]) {
+            [peripheral discoverCharacteristics:@[kMiPPWriteCharUUID, kMiPPReadNotifyCharUUID] forService:svc];
         } else if ([svc.UUID isEqual:kBatteryServiceUUID]) {
             [peripheral discoverCharacteristics:@[kBatteryLevelCharUUID] forService:svc];
         } else if ([svc.UUID isEqual:kDeviceInfoServiceUUID]) {
-            [peripheral discoverCharacteristics:@[kModelNumberCharUUID, kFirmwareRevCharUUID] forService:svc];
+            [peripheral discoverCharacteristics:@[kModelNumberCharUUID, kFirmwareRevCharUUID, kPnpIdCharUUID] forService:svc];
         }
     }
 }
@@ -490,14 +709,29 @@ didDiscoverCharacteristicsForService:(CBService *)service
             }
             continue;
         }
-        if ([ch.UUID isEqual:kBatteryLevelCharUUID]) {
+        if ([ch.UUID isEqual:kMiPPWriteCharUUID]) {
+            self.mippWriteChar = ch;
+        } else if ([ch.UUID isEqual:kMiPPReadNotifyCharUUID]) {
+            self.mippNotifyChar = ch;
+            if (ch.properties & (CBCharacteristicPropertyNotify | CBCharacteristicPropertyIndicate)) {
+                [peripheral setNotifyValue:YES forCharacteristic:ch];
+            }
+        } else if ([ch.UUID isEqual:kBatteryLevelCharUUID]) {
             [peripheral readValueForCharacteristic:ch];
             if (ch.properties & CBCharacteristicPropertyNotify) {
                 [peripheral setNotifyValue:YES forCharacteristic:ch];
             }
-        } else if ([ch.UUID isEqual:kModelNumberCharUUID] || [ch.UUID isEqual:kFirmwareRevCharUUID]) {
+        } else if ([ch.UUID isEqual:kModelNumberCharUUID] ||
+                   [ch.UUID isEqual:kFirmwareRevCharUUID] ||
+                   [ch.UUID isEqual:kPnpIdCharUUID]) {
             [peripheral readValueForCharacteristic:ch];
         }
+    }
+
+    if (!self.dumpGattMode && !self.mippReady && self.mippWriteChar && self.mippNotifyChar) {
+        self.mippReady = YES;
+        [self log:@"MiPP service ready (0000FE10/FE11/FE12)"];
+        [self runMiPPInitHandshake];
     }
 }
 
@@ -511,7 +745,12 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
         printf("    Value %s (%lu B): %s\n",
                characteristic.UUID.UUIDString.UTF8String,
                (unsigned long)characteristic.value.length,
-               characteristic.value.description.UTF8String);
+               hexString(characteristic.value).UTF8String);
+        return;
+    }
+
+    if ([characteristic.UUID isEqual:kMiPPReadNotifyCharUUID]) {
+        [self handleMiPPNotify:characteristic.value];
         return;
     }
 
@@ -527,6 +766,12 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
             self.firmwareRev = [fw stringByTrimmingCharactersInSet:[NSCharacterSet controlCharacterSet]];
             [self publishUserDefaults];
         }
+    } else if ([characteristic.UUID isEqual:kPnpIdCharUUID] && characteristic.value.length >= 7) {
+        const uint8_t *p = characteristic.value.bytes;
+        self.pnpVid = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+        self.pnpPid = (uint16_t)(p[3] | ((uint16_t)p[4] << 8));
+        [self log:@"PnP ID: src=%u vid=0x%04x pid=0x%04x (%u)", p[0], self.pnpVid, self.pnpPid, self.pnpPid];
+        [self publishUserDefaults];
     } else if ([characteristic.UUID isEqual:kModelNumberCharUUID]) {
         NSString *model = [[NSString alloc] initWithData:characteristic.value encoding:NSUTF8StringEncoding];
         if (model.length > 0) {
@@ -541,16 +786,23 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
 - (void)publishUserDefaults {
     NSInteger effectiveSoc = self.lastCharger.chargerSoc > 0 ? self.lastCharger.chargerSoc
                            : (self.bleSoc >= 0 ? self.bleSoc : -1);
+    BOOL effectiveCharging = self.lastCharger.charging || self.mippCharging;
 
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     d[@"Name"] = self.penName ?: @"Xiaomi Focus Pen";
     if (self.targetMac.length == 17) d[@"MAC"] = self.targetMac;
     if (effectiveSoc >= 0 && effectiveSoc <= 100) d[@"SOC"] = @(effectiveSoc);
     d[@"Connected"] = @(self.bleConnected);
+    d[@"MiPPReady"] = @(self.mippReady);
     d[@"Attached"] = @(self.lastCharger.attached);
-    d[@"Charging"] = @(self.lastCharger.charging);
+    d[@"Charging"] = @(effectiveCharging);
     d[@"Full"] = @(self.lastCharger.full);
     if (self.firmwareRev.length > 0) d[@"Firmware"] = self.firmwareRev;
+    if (self.pnpPid > 0) d[@"PnPPid"] = @(self.pnpPid);
+    if (self.lastGesture.length > 0) {
+        d[@"LastGesture"] = self.lastGesture;
+        d[@"GestureSeq"] = @(self.gestureSeq);
+    }
     d[@"UpdatedAt"] = @((NSInteger)[[NSDate date] timeIntervalSince1970]);
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -560,9 +812,9 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
     if (effectiveSoc != self.lastPublishedSoc) {
         self.lastPublishedSoc = effectiveSoc;
         if (self.verbose) {
-            [self log:@"published org.piano.pen: name=%@ mac=%@ soc=%ld%% connected=%d attached=%d charging=%d",
+            [self log:@"published org.piano.pen: name=%@ mac=%@ soc=%ld%% connected=%d mipp=%d attached=%d charging=%d",
                  d[@"Name"], d[@"MAC"] ?: @"-", (long)effectiveSoc,
-                 self.bleConnected, self.lastCharger.attached, self.lastCharger.charging];
+                 self.bleConnected, self.mippReady, self.lastCharger.attached, effectiveCharging];
         }
     }
 }
@@ -583,22 +835,30 @@ static int printStatusOnly(void) {
                (unsigned long)snap.bleConnectSeq);
     }
     printf("UserDefaults (%s):\n", kPenDefaultsDomain.UTF8String);
-    printf("  Name=%s MAC=%s SOC=%s Connected=%d\n",
+    printf("  Name=%s MAC=%s SOC=%s Connected=%d MiPPReady=%d Charging=%d Firmware=%s\n",
            [saved[@"Name"] isKindOfClass:[NSString class]] ? [saved[@"Name"] UTF8String] : "(none)",
            [saved[@"MAC"] isKindOfClass:[NSString class]] ? [saved[@"MAC"] UTF8String] : "(none)",
            saved[@"SOC"] ? [[saved[@"SOC"] stringValue] UTF8String] : "(none)",
-           [saved[@"Connected"] boolValue]);
+           [saved[@"Connected"] boolValue],
+           [saved[@"MiPPReady"] boolValue],
+           [saved[@"Charging"] boolValue],
+           [saved[@"Firmware"] isKindOfClass:[NSString class]] ? [saved[@"Firmware"] UTF8String] : "(none)");
     return 0;
 }
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        kBatteryServiceUUID = [CBUUID UUIDWithString:@"180F"];
-        kBatteryLevelCharUUID = [CBUUID UUIDWithString:@"2A19"];
-        kDeviceInfoServiceUUID = [CBUUID UUIDWithString:@"180A"];
-        kModelNumberCharUUID = [CBUUID UUIDWithString:@"2A24"];
-        kFirmwareRevCharUUID = [CBUUID UUIDWithString:@"2A26"];
-        kHidServiceUUID = [CBUUID UUIDWithString:@"1812"];
+        kBatteryServiceUUID     = [CBUUID UUIDWithString:@"180F"];
+        kBatteryLevelCharUUID   = [CBUUID UUIDWithString:@"2A19"];
+        kDeviceInfoServiceUUID  = [CBUUID UUIDWithString:@"180A"];
+        kModelNumberCharUUID    = [CBUUID UUIDWithString:@"2A24"];
+        kFirmwareRevCharUUID    = [CBUUID UUIDWithString:@"2A28"];
+        kPnpIdCharUUID          = [CBUUID UUIDWithString:@"2A50"];
+        kHidServiceUUID         = [CBUUID UUIDWithString:@"1812"];
+
+        kMiPPServiceUUID        = [CBUUID UUIDWithString:@"0000FE10-AA6C-462A-964A-7F2ED5B3E512"];
+        kMiPPWriteCharUUID      = [CBUUID UUIDWithString:@"0000FE11-AA6C-462A-964A-7F2ED5B3E512"];
+        kMiPPReadNotifyCharUUID = [CBUUID UUIDWithString:@"0000FE12-AA6C-462A-964A-7F2ED5B3E512"];
 
         BOOL dumpGatt = NO;
         BOOL verbose = NO;
