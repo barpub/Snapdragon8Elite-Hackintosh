@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Cloud CI & artifact build for Xiaomi Focus Pen support on Xiaomi Pad 8 Pro (piano):
+#   1. host-tests: C++20 -Wall -Wextra -Werror unit tests (PianoPenCharger + StylusHidModel)
+#   2. macos-focus-pen-userland: real arm64 macOS build of piano-pen-daemon &
+#      PianoPencilBanner.app + 3D/2D Metal preview snapshots + ready-to-install tarball
+#   3. linux-k273-pen-charger-kext: real arm64e XNU 27.3 kext compilation, symbol import
+#      check, and transient KC link verification (Apple KC deleted on exit; never uploaded)
+name: Focus Pen CI & Artifacts
+
+on:
+  push:
+    branches:
+      - "feat/xiaomi-focus-pen"
+  workflow_dispatch:
+    inputs:
+      run_k273_kext_compile:
+        description: Compile arm64e PianoPenCharger kext against XNU 27.3 on Linux container
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: focus-pen-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compile and run PianoPenCharger C++20 host tests
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            -I drivers/PianoPenCharger \
+            drivers/PianoPenCharger/tests/pen_charger_host.cpp \
+            -o /tmp/pen_charger_host
+          /tmp/pen_charger_host
+
+      - name: Compile and run PianoTouch StylusHidModel C++20 host tests
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            -I drivers/PianoTouch \
+            drivers/PianoTouch/tests/stylus_hid_host.cpp \
+            -o /tmp/stylus_hid_host
+          /tmp/stylus_hid_host
+
+      - name: Validate native kext descriptor rules
+        run: |
+          python3 tooling/k27/check-native-kexts.py --self-test
+          mkdir -p out/k27/kext out/native-kexts/PianoPenCharger
+          OUT_SED=$(printf '%s' "$PWD/out" | sed 's/[\\&#]/\\&/g')
+          sed "s#@OUT@#$OUT_SED#g" tooling/k27/kext/PianoPenCharger.json > out/k27/kext/PianoPenCharger.json
+          python3 tooling/k27/check-native-kexts.py "$PWD" "$PWD/out/k27/kext/PianoPenCharger.json"
+
+  macos-focus-pen-userland:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build & verify piano-pen-daemon (arm64 macOS)
+        working-directory: tooling/userland/piano-pen-daemon
+        run: |
+          make build
+          file ./piano-pen-daemon
+          ./piano-pen-daemon --help
+          ./piano-pen-daemon --status
+
+      - name: Build, sign & verify PianoPencilBanner.app (arm64 macOS)
+        working-directory: tooling/userland/piano-pencil-banner
+        run: |
+          chmod +x scripts/*.sh
+          bash ./scripts/build.sh
+          BIN="./build/PianoPencilBanner.app/Contents/MacOS/PianoPencilBanner"
+          file "$BIN"
+          "$BIN" --help
+          "$BIN" --list-presets
+          "$BIN" --list-settings
+          "$BIN" --print-state
+
+      - name: Render 2x 3D & 2D preview PNGs
+        working-directory: tooling/userland/piano-pencil-banner
+        run: |
+          mkdir -p "$RUNNER_TEMP/previews"
+          BIN="./build/PianoPencilBanner.app/Contents/MacOS/PianoPencilBanner"
+          "$BIN" --mode 3d --demo-charging --render-preview "$RUNNER_TEMP/previews/focus_pen_3d_charging.png" || true
+          "$BIN" --mode 2d --demo-charging --render-preview "$RUNNER_TEMP/previews/focus_pen_2d_charging.png" || true
+          "$BIN" --mode 2d --demo-mislocated --render-preview "$RUNNER_TEMP/previews/focus_pen_2d_mislocated.png" || true
+          ls -la "$RUNNER_TEMP/previews"
+
+      - name: Package ready-to-install macOS arm64 bundle
+        run: |
+          STAGE="$RUNNER_TEMP/piano-focus-pen-macos-arm64"
+          mkdir -p "$STAGE/bin" "$STAGE/LaunchAgents" "$STAGE/previews"
+          cp -R tooling/userland/piano-pencil-banner/build/PianoPencilBanner.app "$STAGE/"
+          cp tooling/userland/piano-pen-daemon/piano-pen-daemon "$STAGE/bin/"
+          cp tooling/userland/piano-pen-daemon/org.piano.pen.daemon.plist "$STAGE/LaunchAgents/"
+          cp tooling/userland/piano-pencil-banner/LaunchAgent/org.piano.pencilbanner.plist "$STAGE/LaunchAgents/" 2>/dev/null || true
+          cp "$RUNNER_TEMP/previews/"*.png "$STAGE/previews/" 2>/dev/null || true
+
+          cat > "$STAGE/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          mkdir -p "$HOME/Applications" "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
+
+          rm -rf "$HOME/Applications/PianoPencilBanner.app"
+          cp -R "$HERE/PianoPencilBanner.app" "$HOME/Applications/PianoPencilBanner.app"
+          cp "$HERE/bin/piano-pen-daemon" "$HOME/.local/bin/piano-pen-daemon"
+          chmod +x "$HOME/.local/bin/piano-pen-daemon"
+
+          DAEMON_PLIST="$HOME/Library/LaunchAgents/org.piano.pen.daemon.plist"
+          sed "s|__BIN_PATH__|$HOME/.local/bin/piano-pen-daemon|g" \
+            "$HERE/LaunchAgents/org.piano.pen.daemon.plist" > "$DAEMON_PLIST"
+          launchctl unload "$DAEMON_PLIST" 2>/dev/null || true
+          launchctl load "$DAEMON_PLIST"
+
+          BANNER_PLIST="$HOME/Library/LaunchAgents/org.piano.pencilbanner.plist"
+          cat > "$BANNER_PLIST" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>Label</key>
+              <string>org.piano.pencilbanner</string>
+              <key>ProgramArguments</key>
+              <array>
+                  <string>$HOME/Applications/PianoPencilBanner.app/Contents/MacOS/PianoPencilBanner</string>
+              </array>
+              <key>RunAtLoad</key>
+              <true/>
+              <key>KeepAlive</key>
+              <true/>
+              <key>ProcessType</key>
+              <string>Interactive</string>
+          </dict>
+          </plist>
+          PLIST
+          launchctl unload "$BANNER_PLIST" 2>/dev/null || true
+          launchctl load "$BANNER_PLIST"
+
+          echo "Installed Xiaomi Focus Pen macOS suite:"
+          echo "  - $HOME/Applications/PianoPencilBanner.app"
+          echo "  - $HOME/.local/bin/piano-pen-daemon"
+          echo "Test HUD now: \"$HOME/Applications/PianoPencilBanner.app/Contents/MacOS/PianoPencilBanner\" --demo --once"
+          echo "Check status: \"$HOME/.local/bin/piano-pen-daemon\" --status"
+          EOF
+          chmod +x "$STAGE/install.sh"
+
+          mkdir -p "$RUNNER_TEMP/dist"
+          tar -czf "$RUNNER_TEMP/dist/piano-focus-pen-macos-arm64.tar.gz" -C "$RUNNER_TEMP" piano-focus-pen-macos-arm64
+          cp "$RUNNER_TEMP/previews/"*.png "$RUNNER_TEMP/dist/" 2>/dev/null || true
+          ( cd "$RUNNER_TEMP/dist" && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS )
+
+      - name: Upload macOS arm64 Focus Pen bundle & previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: piano-focus-pen-macos-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/dist
+          retention-days: 30
+
+  linux-k273-pen-charger-kext:
+    if: ${{ github.event_name == 'push' || inputs.run_k273_kext_compile }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/mccding/snapdragon8elite-hackintosh-builder:latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Bootstrap k27 Linux XNU kernel tree
+        run: |
+          export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
+          export WORK="$RUNNER_TEMP/linux-k27"
+          export OUT="$RUNNER_TEMP/kernel-out"
+          export JOBS="$(nproc)"
+          mkdir -p "$OUT"
+          bash tooling/linux/bootstrap-k27-linux.sh
+
+      - name: Compile arm64e PianoPenCharger kext & check kernel symbol imports
+        run: |
+          export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
+          export PIANO_K27_TREE="$UNIXNU_RESEARCH/k27-tree"
+          export K27_KERNEL="$PIANO_K27_TREE/out/k27/kernel-k27-0059-native.macho"
+          [ -f "$K27_KERNEL" ] || K27_KERNEL="$(ls "$RUNNER_TEMP/kernel-out"/kernel-k27-*.macho | head -1)"
+          export K27_KERNEL
+          chmod +x tooling/k27/build-native-piano-pen-charger.sh
+          bash tooling/k27/build-native-piano-pen-charger.sh
+          ls -la out/native-kexts/PianoPenCharger
+
+      - name: Verify linking PianoPenCharger into transient k273 KC (Apple KC deleted on exit)
+        run: |
+          export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
+          export K27_DIR="$UNIXNU_RESEARCH/k27-tree"
+          mkdir -p "$RUNNER_TEMP/kext-out"
+          cp out/native-kexts/PianoPenCharger/*.o out/native-kexts/PianoPenCharger/objects.json "$RUNNER_TEMP/kext-out/"
+          bash tooling/ci/with-kernelcache.sh bash -c '
+            set -euo pipefail
+            T="$RUNNER_TEMP/k273-tree"
+            K=$(K273_TREE="$T" PIANO_K27_TREE="$K27_DIR" K273_INPUTS="$K273_INPUTS" \
+                bash tooling/k273/prepare-k27-tree.sh "${K27_TREE_TOP:-0066}" | tail -1)
+            [ -f "$K" ] || { echo "prepare-k27-tree.sh produced no kernel" >&2; exit 1; }
+            cp "$K" "$RUNNER_TEMP/kext-out/kernel-k273-native.macho"
+            mkdir -p out/k27/kext
+            OUT_SED=$(printf "%s" "$PWD/out" | sed "s/[\\&#]/\\&/g")
+            sed "s#@OUT@#$OUT_SED#g" tooling/k27/kext/PianoPenCharger.json > out/k27/kext/PianoPenCharger.json
+            PIANO_K27_TREE="$T" KC_BASE="$K273_KC" KC_BUILDER="$T/k27/kc-build273-piano.py" \
+              bash tooling/kc/build-kc-k27.sh "$K" "$RUNNER_TEMP/test-kc273-pen.bin" \
+              "$PWD/out/k27/kext/PianoPenCharger.json" | tee "$RUNNER_TEMP/kext-out/kc-link-verify.log"
+            rm -f "$RUNNER_TEMP/test-kc273-pen.bin" "$RUNNER_TEMP/test-kc273-pen.log" "$RUNNER_TEMP/test-kc273-pen.sha256"
+          '
+          ( cd "$RUNNER_TEMP/kext-out" && sha256sum * > SHA256SUMS && cat SHA256SUMS )
+
+      - name: Upload open-source PianoPenCharger arm64e kext objects & link log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: piano-pen-charger-kext-arm64e-${{ github.sha }}
+          path: ${{ runner.temp }}/kext-out
+          retention-days: 30
+          if-no-files-found: warn
