@@ -200,8 +200,11 @@ jobs:
         run: |
           export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
           export K27_DIR="$UNIXNU_RESEARCH/k27-tree"
+          export PIANO_K27_TREE="$K27_DIR"
           mkdir -p "$RUNNER_TEMP/kext-out"
           cp out/native-kexts/PianoPenCharger/*.o out/native-kexts/PianoPenCharger/objects.json "$RUNNER_TEMP/kext-out/"
+          # ARMPlatformStandIn provides AppleARMPlatform stand-in required by kc-build273-piano.py
+          PATH="/usr/bin:/bin:$PATH" bash tooling/k27/build-native-standin.sh
           bash tooling/ci/with-kernelcache.sh bash -c '
             set -euo pipefail
             T="$RUNNER_TEMP/k273-tree"
@@ -211,11 +214,13 @@ jobs:
             cp "$K" "$RUNNER_TEMP/kext-out/kernel-k273-native.macho"
             mkdir -p out/k27/kext
             OUT_SED=$(printf "%s" "$PWD/out" | sed "s/[\\&#]/\\&/g")
+            sed "s#@OUT@#$OUT_SED#g" tooling/k27/kext/ARMPlatformStandIn.json > out/k27/kext/ARMPlatformStandIn.json
             sed "s#@OUT@#$OUT_SED#g" tooling/k27/kext/PianoPenCharger.json > out/k27/kext/PianoPenCharger.json
             PIANO_K27_TREE="$T" KC_BASE="$K273_KC" KC_BUILDER="$T/k27/kc-build273-piano.py" \
               bash tooling/kc/build-kc-k27.sh "$K" "$RUNNER_TEMP/test-kc273-pen.bin" \
+              "$PWD/out/k27/kext/ARMPlatformStandIn.json" \
               "$PWD/out/k27/kext/PianoPenCharger.json" | tee "$RUNNER_TEMP/kext-out/kc-link-verify.log"
-            rm -f "$RUNNER_TEMP/test-kc273-pen.bin" "$RUNNER_TEMP/test-kc273-pen.log" "$RUNNER_TEMP/test-kc273-pen.sha256"
+            rm -f "$RUNNER_TEMP/test-kc273-pen.bin" "$RUNNER_TEMP/test-kc273-pen.log" "$RUNNER_TEMP/test-kc273-pen.sha256" "$RUNNER_TEMP/test-kc273-pen.bin.input.bin" "$RUNNER_TEMP/test-kc273-pen.nm" "$RUNNER_TEMP/test-kc273-pen.natives.json"
           '
           ( cd "$RUNNER_TEMP/kext-out" && sha256sum * > SHA256SUMS && cat SHA256SUMS )
 
