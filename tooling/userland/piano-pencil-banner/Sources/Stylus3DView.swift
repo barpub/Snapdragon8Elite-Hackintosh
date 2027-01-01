@@ -2,11 +2,12 @@ import AppKit
 import SceneKit
 import QuartzCore
 
-/// Mode 2: Procedural PBR 3D OPPO Pencil 2 Pro built with SceneKit.
+/// Mode 2: Procedural PBR 3D Xiaomi Focus Pen (White & Gold / Obsidian Black /
+/// Titanium Silver) & Xiaomi Smart Pen 2nd Gen built with SceneKit.
 /// - D-shaped barrel with real flat magnetic face & smooth chamfer
-/// - Micro-pebble matte leather bump/roughness procedural textures on curved body
-/// - Satin charcoal flat face featuring crisp `oppo` wordmark texture
-/// - Brushed silver/chrome chamfered tail cap + metallic nib seam ring
+/// - Satin matte body with champagne-gold nib collar & tail accent rings
+/// - Sculpted 3-button side cluster (Spotlight / Primary / Secondary) on Focus Pen
+/// - Crisp `xiaomi` wordmark texture along the flat magnetic face
 /// - Equirectangular studio softbox environment lighting for authentic rolling specular reflections
 /// - Idles completely paused (`rendersContinuously = false`, `isPlaying = false`) -> 0% idle GPU/CPU
 final class Stylus3DView: NSView, StylusHeroProtocol {

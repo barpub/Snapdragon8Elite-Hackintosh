@@ -18,7 +18,7 @@ struct LineIo {
   void (*delayUs)(void *ctx, unsigned us);
 };
 
-enum class I2c : uint8_t { ok, nackAddress, nackData, busBusy, stretchTimeout };
+enum class I2c : uint8_t { ok, nackAddress, nackData, busBusy, stretchTimeout, badParam };
 
 inline const char *i2cName(I2c r)
 {
@@ -28,6 +28,7 @@ inline const char *i2cName(I2c r)
   case I2c::nackData: return "no ack (data)";
   case I2c::busBusy: return "bus held low";
   case I2c::stretchTimeout: return "clock stretch timeout";
+  case I2c::badParam: return "invalid parameter";
   }
   return "?";
 }

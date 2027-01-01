@@ -117,7 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ChargerReader.shared.configure(serviceName: current.ioServiceName)
             if let raw = ChargerReader.shared.readFast() {
                 let s = PenChargerState.resolveFull(from: raw, settings: current)
-                print("mode=\(current.renderMode.rawValue) glass=\(current.glassMode.rawValue) appearance=\(current.appearanceMode.rawValue) pen=\(s.penName) attached=\(s.attached) mislocated=\(s.mislocated) mislocatedCount=\(raw.mislocatedCount) charging=\(s.charging) full=\(s.full) soc=\(s.soc.map(String.init) ?? "nil") source=\(s.socSource)")
+                let macDesc = raw.penMac ?? "none"
+                print("mode=\(current.renderMode.rawValue) glass=\(current.glassMode.rawValue) appearance=\(current.appearanceMode.rawValue) pen=\(s.penName) attached=\(s.attached) mislocated=\(s.mislocated) placeErr=\(raw.placeErr) mislocatedCount=\(raw.mislocatedCount) charging=\(s.charging) full=\(s.full) soc=\(s.soc.map(String.init) ?? "nil") mac=\(macDesc) vout=\(raw.txVoutMv)mV iout=\(raw.txIoutMa)mA ss=\(raw.txSs) irq=\(raw.irqMode) phase=\(raw.phase) source=\(s.socSource)")
             } else if let bt = PenChargerState.readBluetoothStylus(matching: current.customPenName.isEmpty ? current.stylusModel.shortName : current.customPenName) {
                 let s = PenChargerState.resolveFromBluetooth(bt, settings: current)
                 print("mode=\(current.renderMode.rawValue) glass=\(current.glassMode.rawValue) appearance=\(current.appearanceMode.rawValue) \(current.ioServiceName)=unavailable btPen=\(s.penName) connected=\(bt.connected) charging=\(s.charging) full=\(s.full) soc=\(s.soc.map(String.init) ?? "nil") source=\(s.socSource)")
@@ -589,12 +590,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if banner.isBannerVisible {
             desired = 0.35
             tolerance = 0.05
+        } else if lastRaw == nil {
+            // Standalone Bluetooth fallback (no PianoPenCharger kext loaded):
+            // back off aggressively with generous coalescing leeway for ~0% idle CPU.
+            desired = 2.50
+            tolerance = 0.60
         } else if lastRaw?.attached == true {
-            desired = 0.90
-            tolerance = 0.20
+            desired = 1.20
+            tolerance = 0.30
         } else {
-            desired = 0.50
-            tolerance = 0.12
+            desired = 0.65
+            tolerance = 0.20
         }
 
         if abs(currentInterval - desired) < 0.01, timer != nil {

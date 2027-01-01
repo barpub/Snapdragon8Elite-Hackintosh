@@ -13,6 +13,13 @@ struct RawChargerSnapshot: Equatable {
     let charging: Bool
     let full: Bool
     let chargerSOC: Int?
+    let penMac: String?
+    let txVoutMv: Int
+    let txIoutMa: Int
+    let txSs: Int
+    let placeErr: Int
+    let irqMode: Bool
+    let phase: String
 }
 
 struct BluetoothStylusSnapshot: Equatable {
@@ -83,13 +90,28 @@ final class ChargerReader {
                         chargerSOC = v
                     }
                 }
+                let penMac = cfDict["PenMAC"] as? String
+                let txVoutMv = (cfDict["TxVoutMv"] as? NSNumber)?.intValue ?? 0
+                let txIoutMa = (cfDict["TxIoutMa"] as? NSNumber)?.intValue ?? 0
+                let txSs = (cfDict["TxSS"] as? NSNumber)?.intValue ?? 0
+                let placeErr = (cfDict["PlaceErr"] as? NSNumber)?.intValue ?? 0
+                let irqMode = (cfDict["IrqMode"] as? Bool) ?? ((cfDict["IrqMode"] as? NSNumber)?.boolValue ?? false)
+                let phase = (cfDict["Phase"] as? String) ?? "unknown"
+
                 return RawChargerSnapshot(
                     attached: attached,
                     mislocated: mislocated,
                     mislocatedCount: mislocatedCount,
                     charging: charging,
                     full: full,
-                    chargerSOC: chargerSOC
+                    chargerSOC: chargerSOC,
+                    penMac: penMac,
+                    txVoutMv: txVoutMv,
+                    txIoutMa: txIoutMa,
+                    txSs: txSs,
+                    placeErr: placeErr,
+                    irqMode: irqMode,
+                    phase: phase
                 )
             }
 
@@ -122,36 +144,52 @@ struct PenChargerState: Equatable {
         "stylus"
     ]
 
-    static func readBluetoothStylus(matching penName: String) -> BluetoothStylusSnapshot? {
-        // Type 4 = kIOPSSourcesAccessory (Bluetooth accessories including Xiaomi Focus Pen)
-        guard let blob = IOPSCopyPowerSourcesByType(4)?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
+    static func readDaemonStylus(suiteName: String = "org.piano.pen") -> BluetoothStylusSnapshot? {
+        guard !suiteName.isEmpty,
+              let penDefaults = UserDefaults(suiteName: suiteName) else {
             return nil
         }
-
-        let needle = penName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        for ps in list {
-            guard let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any],
-                  let name = desc["Name"] as? String else {
-                continue
-            }
-            let lower = name.lowercased()
-            let matched = (!needle.isEmpty && lower == needle) ||
-                          xiaomiPenKeywords.contains(where: { lower.contains($0) })
-            guard matched else { continue }
-
-            var soc: Int? = nil
-            if let cap = desc["Current Capacity"] as? NSNumber {
-                let v = cap.intValue
-                if v >= 1 && v <= 100 {
-                    soc = v
-                }
-            }
-            let isCharging = (desc["Is Charging"] as? Bool) ??
-                             ((desc["Is Charging"] as? NSNumber)?.boolValue ?? false)
-            return BluetoothStylusSnapshot(connected: true, name: name, soc: soc, charging: isCharging)
+        let connected = penDefaults.bool(forKey: "Connected")
+        let attached = penDefaults.bool(forKey: "Attached")
+        guard connected || attached else { return nil }
+        let name = penDefaults.string(forKey: "Name") ?? "Xiaomi Focus Pen"
+        var soc: Int? = nil
+        if let rawObj = penDefaults.object(forKey: "SOC") as? NSNumber {
+            let v = rawObj.intValue
+            if v >= 1 && v <= 100 { soc = v }
         }
-        return nil
+        let charging = penDefaults.bool(forKey: "Charging")
+        return BluetoothStylusSnapshot(connected: true, name: name, soc: soc, charging: charging)
+    }
+
+    static func readBluetoothStylus(matching penName: String, suiteName: String = "org.piano.pen") -> BluetoothStylusSnapshot? {
+        // Type 4 = kIOPSSourcesAccessory (Bluetooth accessories including Xiaomi Focus Pen)
+        if let blob = IOPSCopyPowerSourcesByType(4)?.takeRetainedValue(),
+           let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] {
+            let needle = penName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            for ps in list {
+                guard let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any],
+                      let name = desc["Name"] as? String else {
+                    continue
+                }
+                let lower = name.lowercased()
+                let matched = (!needle.isEmpty && lower == needle) ||
+                              xiaomiPenKeywords.contains(where: { lower.contains($0) })
+                guard matched else { continue }
+
+                var soc: Int? = nil
+                if let cap = desc["Current Capacity"] as? NSNumber {
+                    let v = cap.intValue
+                    if v >= 1 && v <= 100 {
+                        soc = v
+                    }
+                }
+                let isCharging = (desc["Is Charging"] as? Bool) ??
+                                 ((desc["Is Charging"] as? NSNumber)?.boolValue ?? false)
+                return BluetoothStylusSnapshot(connected: true, name: name, soc: soc, charging: isCharging)
+            }
+        }
+        return readDaemonStylus(suiteName: suiteName)
     }
 
     static func readBluetoothBattery(matching penName: String) -> Int? {
@@ -174,19 +212,36 @@ struct PenChargerState: Equatable {
 
     static func resolveFull(from raw: RawChargerSnapshot, settings: BannerSettings = .load(), forceMislocated: Bool = false) -> PenChargerState {
         var penName = settings.stylusModel.shortName
+        var daemonSOC: Int? = nil
+        var daemonCharging = false
+        if !settings.penDefaultsSuite.isEmpty,
+           let penDefaults = UserDefaults(suiteName: settings.penDefaultsSuite) {
+            if let stateDict = penDefaults.dictionary(forKey: "State") {
+                if settings.customPenName.isEmpty, let name = stateDict["Name"] as? String, !name.isEmpty {
+                    penName = name
+                }
+                if let v = (stateDict["SOC"] as? NSNumber)?.intValue, v >= 1 && v <= 100 {
+                    daemonSOC = v
+                }
+            } else {
+                // Flat keys published by piano-pen-daemon (org.piano.pen)
+                if settings.customPenName.isEmpty, let name = penDefaults.string(forKey: "Name"), !name.isEmpty {
+                    penName = name
+                }
+                if let rawObj = penDefaults.object(forKey: "SOC") as? NSNumber {
+                    let v = rawObj.intValue
+                    if v >= 1 && v <= 100 { daemonSOC = v }
+                }
+                daemonCharging = penDefaults.bool(forKey: "Charging")
+            }
+        }
         if !settings.customPenName.isEmpty {
             penName = settings.customPenName
-        } else if !settings.penDefaultsSuite.isEmpty,
-                  let penDefaults = UserDefaults(suiteName: settings.penDefaultsSuite),
-                  let stateDict = penDefaults.dictionary(forKey: "State"),
-                  let name = stateDict["Name"] as? String,
-                  !name.isEmpty {
-            penName = name
         }
 
         let chargerSOC = raw.chargerSOC
         let btInfo = readBluetoothStylus(matching: penName)
-        let btSOC = btInfo?.soc
+        let btSOC = btInfo?.soc ?? daemonSOC
         if settings.customPenName.isEmpty, let btName = btInfo?.name, !btName.isEmpty {
             penName = btName
         }
@@ -201,7 +256,7 @@ struct PenChargerState: Equatable {
             source = "charger"
         } else if let bt = btSOC {
             resolvedSOC = bt
-            source = "bluetooth"
+            source = btInfo?.soc != nil ? "bluetooth" : "daemon"
         } else if raw.full {
             resolvedSOC = 100
             source = "full-flag"
@@ -211,7 +266,7 @@ struct PenChargerState: Equatable {
         }
 
         let isFull = raw.full || (resolvedSOC == 100)
-        let isCharging = (raw.charging || (btInfo?.charging ?? false)) && !isFull
+        let isCharging = (raw.charging || (btInfo?.charging ?? false) || daemonCharging) && !isFull
 
         return PenChargerState(
             attached: raw.attached,

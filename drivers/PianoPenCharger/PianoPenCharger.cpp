@@ -1,24 +1,34 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoPenCharger: Xiaomi Pad 8 Pro (piano, SM8750) magnetic stylus wireless
-// charger & dual-Hall dock detector (SouthChip SC96231 @ 0x38 on qupv3_se13_i2c
-// gpio20/21 + TLMM Hall pins 200/201/196/197/55/59) for native macOS 27.
+// charger & Hall dock detector (SouthChip SC96231 @ 0x38 on qupv3_se13_i2c
+// gpio20/21 + TLMM Hall pins 200/201/196/197/55/59 + keyboard cover mask 80/11)
+// for native macOS 27.
 //
-// Publishes the IORegistry dictionary "PenCharger" on service PianoPenCharger
-// with keys compatible with PianoPencilBanner and Cui-Tianfu/PencilBanner:
-//   Attached, Mislocated, MislocatedCount, Charging, Full, PenSOC.
+// Publishes the IORegistry dictionary "PenCharger" on service PianoPenCharger:
+//   Attached, Mislocated, MislocatedCount, Charging, Full, PenSOC, PenMAC,
+//   BleConnectSeq, PlaceErr, TxVoutMv, TxIoutMa, TxTdie, TxSS, IrqMode, Phase.
+//
+// Zero-overhead idle architecture:
+//   - Claims TLMM summary IRQ slots (via ../common/PianoIrq.h) on hall3 (200),
+//     hall4 (196), and rx-int (78) when piano-pen-charger-irq=1 (default).
+//   - When detached, the worker thread sleeps until an edge IRQ wakes it
+//     (with a 5 s coalesced fallback and 0 I2C bus transactions).
+//   - When TX is active, rx-int wakes immediately for RTX_INT_* events and
+//     telemetry refreshes at the stock 2.5 s cadence with automatic 18-tick
+//     100% full-battery cutoff.
 //
 // Boot arguments (default: inert, does not probe):
-//   piano-pen-charger=1           read-only survey (TLMM pins + SC96231 0x38
-//                                 I2C ACK probe + live Hall attach/mislocated
-//                                 detection; writes nothing to output GPIOs)
-//   piano-pen-charger=2           enables session control; reverse-TX GPIOs are
+//   piano-pen-charger=1           read-only survey (TLMM Hall detection +
+//                                 one-shot SC96231 check; never writes GPIOs)
+//   piano-pen-charger=2           full charger session; reverse-TX GPIOs are
 //                                 only driven when piano-pen-charger-tx=1 is
 //                                 also explicitly set
-//   piano-pen-charger-tx=1        opt-in to driving reverse-boost (gpio120),
-//                                 reverse-txon (gpio14, active-low), and
-//                                 lp-nen (gpio99) during aligned attach
+//   piano-pen-charger-tx=1        opt-in to external-boost TX power control
+//                                 (gpio14 reverse-txon + gpio120 reverse-boost
+//                                 + SC96231 0x0100 TX enable/disable)
+//   piano-pen-charger-irq=0       disable TLMM summary IRQ (adaptive poll only)
 //   piano-pen-charger-halfbit=US  software I2C half-bit time (default 5 us; 2..50)
-//   piano-pen-charger-poll=MS     Hall polling interval (default 200 ms; 50..1000)
+//   piano-pen-charger-idle=MS     detached fallback interval (default 5000 ms; 200..30000)
 //   piano-pen-charger-hall-active-high=1  invert Hall GPIO polarity (default 0: active-low)
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -35,6 +45,7 @@
 #include "BitI2c.h"
 #include "Sc96231.h"
 #include "PenChargerSession.h"
+#include "../common/PianoIrq.h"
 
 using namespace pianopencharger;
 
@@ -47,8 +58,9 @@ namespace {
 struct Args {
   uint32_t level = 0;
   bool txOptIn = false;
+  bool useIrq = true;
   uint32_t halfUs = 5;
-  uint32_t pollMs = 200;
+  uint32_t idleMs = 5000;
   bool hallActiveHigh = false;
 };
 Args gArgs;
@@ -64,8 +76,9 @@ void readArgs()
 {
   gArgs.level = bootArg("piano-pen-charger", 0);
   gArgs.txOptIn = gArgs.level >= 2 && bootArg("piano-pen-charger-tx", 0) == 1;
+  gArgs.useIrq = bootArg("piano-pen-charger-irq", 1) != 0;
   gArgs.halfUs = clampArg(bootArg("piano-pen-charger-halfbit", 5), 2, 50);
-  gArgs.pollMs = clampArg(bootArg("piano-pen-charger-poll", 200), 50, 1000);
+  gArgs.idleMs = clampArg(bootArg("piano-pen-charger-idle", 5000), 200, 30000);
   gArgs.hallActiveHigh = bootArg("piano-pen-charger-hall-active-high", 0) == 1;
 }
 
@@ -133,6 +146,8 @@ enum PinIndex : unsigned {
   kPinHall4S,
   kPinHallPpe,
   kPinHallPpeS,
+  kPinKbFront,
+  kPinKbBack,
   kPinCount,
 };
 
@@ -157,6 +172,8 @@ Pin gPins[kPinCount] = {
   {kGpioHall4SInt, "hall4-s-int", {}, 0, 0},
   {kGpioHallPpeInt, "hall-ppe-int", {}, 0, 0},
   {kGpioHallPpeSInt, "hall-ppe-s-int", {}, 0, 0},
+  {kGpioKeyboardFront, "keyboard-front", {}, 0, 0},
+  {kGpioKeyboardBack, "keyboard-back", {}, 0, 0},
 };
 
 bool isForeign(const Pin &p) { return (p.ctl & kEgpioPresent) && !(p.ctl & kEgpioEnable); }
@@ -186,22 +203,98 @@ void delayUs(void *, unsigned us) { IODelay(us); }
 BitI2c gI2c;
 bool gI2cUsable = false;
 
-bool probeSc96231(void *)
+// RAII guard that temporarily claims gpio20/21 as open-drain GPIO for a single
+// bit-banged SC96231 transaction and restores their original TLMM CTL/IO state.
+struct ScopedI2cPins {
+  bool active = false;
+  ScopedI2cPins()
+  {
+    if (!gI2cUsable) return;
+    const unsigned idxs[2] = {kPinSda, kPinScl};
+    for (unsigned idx : idxs) {
+      wr32(gPins[idx].page.va + kIo, 0);
+      wr32(gPins[idx].page.va + kCtl, openDrainCtl(gPins[idx], false));
+    }
+    IODelay(2 * gArgs.halfUs);
+    active = true;
+  }
+  ~ScopedI2cPins()
+  {
+    if (!active) return;
+    const unsigned idxs[2] = {kPinSda, kPinScl};
+    for (unsigned idx : idxs) {
+      wr32(gPins[idx].page.va + kIo, gPins[idx].io & 2u);
+      wr32(gPins[idx].page.va + kCtl, gPins[idx].ctl);
+    }
+  }
+};
+
+bool hwCheckI2c(void *)
 {
-  if (!gI2cUsable) return false;
-  const unsigned idxs[2] = {kPinSda, kPinScl};
-  for (unsigned idx : idxs) {
-    wr32(gPins[idx].page.va + kIo, 0);
-    wr32(gPins[idx].page.va + kCtl, openDrainCtl(gPins[idx], false));
+  ScopedI2cPins bus;
+  if (!bus.active) return false;
+  const bool ok = sc96231::checkI2c(gI2c, delayUs, nullptr);
+  note("SC96231 checkI2c (0x01cf=0x55 @0x%02x): %s", kSc96231Addr, ok ? "ok" : "fail");
+  return ok;
+}
+
+bool hwSetTxEnable(void *, bool enable)
+{
+  if (!gArgs.txOptIn) return false;
+  ScopedI2cPins bus;
+  if (!bus.active) return false;
+  const bool ok = sc96231::setTxEnable(gI2c, enable);
+  note("SC96231 setTxEnable(%u -> 0x0100=0x%08x): %s",
+       enable ? 1u : 0u, enable ? kCmdEnterTx : kCmdExitTx, ok ? "ok" : "fail");
+  return ok;
+}
+
+bool hwReadAndClearIrq(void *, uint32_t *statusOut)
+{
+  ScopedI2cPins bus;
+  if (!bus.active || !statusOut) return false;
+  return sc96231::readAndClearIrq(gI2c, *statusOut);
+}
+
+bool hwReadTxSs(void *, uint8_t *ssOut)
+{
+  ScopedI2cPins bus;
+  if (!bus.active || !ssOut) return false;
+  return sc96231::readTxSs(gI2c, *ssOut);
+}
+
+bool hwReadTelemetry(void *, bool chsUpdated, ChargerTelemetry *out)
+{
+  ScopedI2cPins bus;
+  if (!bus.active || !out) return false;
+  *out = {};
+  bool anyOk = false;
+
+  uint8_t soc = 0;
+  bool full = false;
+  if (sc96231::readPenSoc(gI2c, chsUpdated, soc, full)) {
+    out->socValid = true;
+    out->penSoc = soc;
+    out->full = full;
+    anyOk = true;
   }
-  IODelay(2 * gArgs.halfUs);
-  const I2c res = gI2c.probe(kSc96231Addr);
-  for (unsigned idx : idxs) {
-    wr32(gPins[idx].page.va + kIo, gPins[idx].io & 2u);
-    wr32(gPins[idx].page.va + kCtl, gPins[idx].ctl);
-  }
-  note("SC96231 I2C probe @0x%02x (gpio%u/gpio%u): %s", kSc96231Addr, kGpioI2cSda, kGpioI2cScl, i2cName(res));
-  return res == I2c::ok;
+  if (sc96231::readTxVout(gI2c, out->voutMv)) anyOk = true;
+  if (sc96231::readTxIout(gI2c, out->ioutMa)) anyOk = true;
+  if (sc96231::readTxTdie(gI2c, out->tdie)) anyOk = true;
+  (void)sc96231::readTxSs(gI2c, out->txSs);
+  if (sc96231::readPenMac(gI2c, out->mac)) anyOk = true;
+
+  out->valid = anyOk;
+  return anyOk;
+}
+
+void hwSetTxOn(void *, bool on)
+{
+  if (!gArgs.txOptIn) return;
+  // Verified in sc96231_set_external_boost_enable: reverse-txon-gpio (gpio14)
+  // is driven HIGH (1) to enable TX and LOW (0) when idle/disabled.
+  writeGpioOutput(kPinRevTxOn, on);
+  note("write reverse-txon (gpio%u) = %u", kGpioReverseTxOn, on ? 1u : 0u);
 }
 
 void hwSetBoost(void *, bool on)
@@ -211,18 +304,10 @@ void hwSetBoost(void *, bool on)
   note("write reverse-boost (gpio%u) = %u", kGpioReverseBoost, on ? 1u : 0u);
 }
 
-void hwSetTxOn(void *, bool on)
-{
-  if (!gArgs.txOptIn) return;
-  const bool level = kReverseTxOnActiveLow ? !on : on;
-  writeGpioOutput(kPinRevTxOn, level);
-  note("write reverse-txon (gpio%u, active-low) = %u (logical %u)", kGpioReverseTxOn, level ? 1u : 0u, on ? 1u : 0u);
-}
-
 void hwSetLp(void *, bool lowPower)
 {
   if (!gArgs.txOptIn) return;
-  // lp-nen-gpio is active-low in DTBO (default output-high when idle).
+  // lp-nen-gpio (gpio99) is default HIGH when idle.
   writeGpioOutput(kPinLpNen, lowPower);
 }
 
@@ -236,6 +321,8 @@ HallSnapshot sampleHalls()
   h.hallPpe = readHallActive(kPinHallPpe);
   h.hallPpeS = readHallActive(kPinHallPpeS);
   h.rxInt = !readPinLevel(kPinRxInt);
+  h.keyboardFront = !readPinLevel(kPinKbFront);
+  h.keyboardBack = !readPinLevel(kPinKbBack);
   return h;
 }
 
@@ -252,12 +339,20 @@ class PianoPenCharger : public IOService {
  private:
   static void workerEntry(void *arg, wait_result_t);
   void workerLoop();
+  void setupIrqs();
+  void disarmIrqs();
+  bool waitNext(uint32_t waitMs, bool watchRxInt);
   void publishState();
 
   thread_t fThread = nullptr;
   volatile bool fStop = false;
   volatile bool fSuspended = false;
   PenChargerSession fSession;
+  pianoirq::tlmm::Pin fIrqHall3{};
+  pianoirq::tlmm::Pin fIrqHall4{};
+  pianoirq::tlmm::Pin fIrqRxInt{};
+  bool fIrqActive = false;
+  pianoirq::WakeStats fWakeStats{};
 };
 
 OSDefineMetaClassAndStructors(PianoPenCharger, IOService)
@@ -292,17 +387,25 @@ bool PianoPenCharger::start(IOService *provider)
   gI2cUsable = !isForeign(gPins[kPinSda]) && !isForeign(gPins[kPinScl]);
   gI2c.configure({nullptr, lineSda, lineScl, readSda, readScl, delayUs}, gArgs.halfUs, 1000u);
 
+  setupIrqs();
+  fWakeStats = pianoirq::wakeStats(pianoirq::wakeLogMs());
+
   SessionConfig cfg{};
   cfg.allowTxControl = gArgs.txOptIn;
+  cfg.idlePollMs = gArgs.idleMs;
   HardwareOps ops{};
-  ops.probeI2c = probeSc96231;
-  ops.setReverseBoost = hwSetBoost;
+  ops.checkI2c = hwCheckI2c;
+  ops.setTxEnable = hwSetTxEnable;
+  ops.readAndClearIrq = hwReadAndClearIrq;
+  ops.readTxSs = hwReadTxSs;
+  ops.readTelemetry = hwReadTelemetry;
   ops.setReverseTxOn = hwSetTxOn;
+  ops.setReverseBoost = hwSetBoost;
   ops.setLpMode = hwSetLp;
   fSession.init(ops, cfg);
 
-  note("started (level=%u, tx=%u, poll=%ums, i2cAck=%u, hallMask=0x%x)",
-       gArgs.level, gArgs.txOptIn ? 1u : 0u, gArgs.pollMs,
+  note("started (level=%u, tx=%u, irq=%u, idle=%ums, i2cAck=%u, hallMask=0x%x)",
+       gArgs.level, gArgs.txOptIn ? 1u : 0u, fIrqActive ? 1u : 0u, gArgs.idleMs,
        fSession.status().i2cAck ? 1u : 0u, sampleHalls().mask());
 
   publishState();
@@ -312,7 +415,8 @@ bool PianoPenCharger::start(IOService *provider)
   registerService();
 
   if (kernel_thread_start(workerEntry, this, &fThread) != KERN_SUCCESS) {
-    note("failed to start polling thread");
+    note("failed to start worker thread");
+    disarmIrqs();
     piano_pen_charger_stage = -2;
     return false;
   }
@@ -320,9 +424,40 @@ bool PianoPenCharger::start(IOService *provider)
   return true;
 }
 
+void PianoPenCharger::setupIrqs()
+{
+  fIrqActive = false;
+  if (!gArgs.useIrq) return;
+
+  char why[128] = {};
+  const bool h3 = fIrqHall3.open("PianoPenCharger", kGpioHall3Int, gPins[kPinHall3].page.va,
+                                 pianoirq::tlmm::Trigger::both, why, sizeof why);
+  if (!h3) note("hall3 irq unavailable (%s); falling back to adaptive polling", why);
+
+  why[0] = '\0';
+  const bool h4 = fIrqHall4.open("PianoPenCharger", kGpioHall4Int, gPins[kPinHall4].page.va,
+                                 pianoirq::tlmm::Trigger::both, why, sizeof why);
+  if (!h4) note("hall4 irq unavailable (%s)", why);
+
+  why[0] = '\0';
+  const bool rx = fIrqRxInt.open("PianoPenCharger", kGpioRxInt, gPins[kPinRxInt].page.va,
+                                 pianoirq::tlmm::Trigger::falling, why, sizeof why);
+  if (!rx) note("rx-int irq unavailable (%s)", why);
+
+  fIrqActive = h3 || h4 || rx;
+}
+
+void PianoPenCharger::disarmIrqs()
+{
+  if (fIrqHall3.ok) fIrqHall3.mask();
+  if (fIrqHall4.ok) fIrqHall4.mask();
+  if (fIrqRxInt.ok) fIrqRxInt.mask();
+}
+
 void PianoPenCharger::stop(IOService *provider)
 {
   fStop = true;
+  disarmIrqs();
   if (fThread) {
     thread_deallocate(fThread);
     fThread = nullptr;
@@ -343,6 +478,7 @@ IOReturn PianoPenCharger::setPowerState(unsigned long state, IOService *)
 {
   if (state == 0) {
     fSuspended = true;
+    disarmIrqs();
     fSession.suspend(nowMs());
     publishState();
   } else {
@@ -359,23 +495,77 @@ void PianoPenCharger::workerEntry(void *arg, wait_result_t)
   thread_terminate(current_thread());
 }
 
+bool PianoPenCharger::waitNext(uint32_t waitMs, bool watchRxInt)
+{
+  // When TLMM summary IRQs are live, arm the relevant edge pins and block on
+  // the primary wakeup source (rx-int while TX active, hall3 while detached).
+  // Any secondary pin's edge is also checked immediately on wakeup or latch.
+  const bool hall3Live = fIrqHall3.live();
+  const bool hall4Live = fIrqHall4.live();
+  const bool rxLive = watchRxInt && fIrqRxInt.live();
+
+  if (hall3Live) { fIrqHall3.clear(); fIrqHall3.arm(); }
+  if (hall4Live) { fIrqHall4.clear(); fIrqHall4.arm(); }
+  if (rxLive) { fIrqRxInt.clear(); fIrqRxInt.arm(); }
+
+  bool wokeByIrq = false;
+  if (rxLive) {
+    const uint32_t seen = fIrqRxInt.gen();
+    if (fIrqRxInt.latched() || (hall3Live && fIrqHall3.latched()) || (hall4Live && fIrqHall4.latched())) {
+      wokeByIrq = true;
+    } else {
+      wokeByIrq = fIrqRxInt.wait(seen, waitMs);
+    }
+  } else if (hall3Live) {
+    const uint32_t seen = fIrqHall3.gen();
+    if (fIrqHall3.latched() || (hall4Live && fIrqHall4.latched())) {
+      wokeByIrq = true;
+    } else {
+      wokeByIrq = fIrqHall3.wait(seen, waitMs);
+    }
+  } else if (hall4Live) {
+    const uint32_t seen = fIrqHall4.gen();
+    wokeByIrq = fIrqHall4.latched() ? true : fIrqHall4.wait(seen, waitMs);
+  } else {
+    // Pure polling fallback (bounded to <= 250 ms for snappy attach without IRQ).
+    const uint32_t pollMs = waitMs > 250u ? 250u : waitMs;
+    IOSleep(pollMs);
+  }
+
+  if (hall3Live) { fIrqHall3.mask(); fIrqHall3.clear(); }
+  if (hall4Live) { fIrqHall4.mask(); fIrqHall4.clear(); }
+  if (rxLive) { fIrqRxInt.mask(); fIrqRxInt.clear(); }
+  return wokeByIrq;
+}
+
 void PianoPenCharger::workerLoop()
 {
   while (!fStop) {
+    const uint64_t t = nowMs();
     if (!fSuspended) {
       const HallSnapshot halls = sampleHalls();
-      if (fSession.step(nowMs(), halls)) {
+      if (fSession.step(t, halls)) {
         publishState();
       }
     }
-    IOSleep(gArgs.pollMs);
+
+    pianoirq::WakeStats::Window win{};
+    if (fWakeStats.due(t, &win)) {
+      note("idle: %u wakeups in %u s (irq %u, timeout %u, phase=%s)",
+           win.wakeups, win.seconds, win.irqs, win.timeouts, phaseName(fSession.status().phase));
+    }
+
+    const uint32_t waitMs = fSession.nextWaitMs(t);
+    const bool watchRx = (fSession.status().phase == Phase::TxActive);
+    const bool byIrq = waitNext(waitMs, watchRx);
+    fWakeStats.count(byIrq ? pianoirq::Woke::irq : pianoirq::Woke::timeout);
   }
 }
 
 void PianoPenCharger::publishState()
 {
   const PenChargerStatus &s = fSession.status();
-  OSDictionary *dict = OSDictionary::withCapacity(12);
+  OSDictionary *dict = OSDictionary::withCapacity(20);
   if (!dict) return;
 
   auto setBool = [&](const char *k, bool v) {
@@ -400,11 +590,24 @@ void PianoPenCharger::publishState()
   setNum("MislocatedCount", s.mislocatedCount);
   setBool("Charging", s.charging);
   setBool("Full", s.full);
-  setNum("PenSOC", s.penSoc);
+  setNum("PenSOC", s.penSocValid ? s.penSoc : 0u);
 
-  // Hardware diagnostic fields:
+  // Magnetic BLE auto-pair & verified SC96231 telemetry:
+  char macStr[18] = {};
+  formatPenMac(s.penMac, macStr);
+  if (s.penMac.valid) setStr("PenMAC", macStr);
+  setNum("BleConnectSeq", s.bleConnectSeq);
+  setNum("PlaceErr", uint32_t(s.placeError));
+  setNum("TxVoutMv", s.txVoutMv);
+  setNum("TxIoutMa", s.txIoutMa);
+  setNum("TxTdie", s.txTdie);
+  setNum("TxSS", s.txSs);
+  setNum("LastIrqMask", s.lastIrqMask);
+
+  // Hardware & power diagnostic fields:
   setBool("I2cAck", s.i2cAck);
   setNum("I2cAddress", kSc96231Addr);
+  setBool("IrqMode", fIrqActive);
   setNum("HallMask", s.hallMask);
   setBool("TxBoostOn", s.txBoostOn);
   setBool("TxOn", s.txOn);
