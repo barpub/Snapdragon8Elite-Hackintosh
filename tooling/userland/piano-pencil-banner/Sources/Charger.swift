@@ -24,6 +24,7 @@ struct RawChargerSnapshot: Equatable {
 
 struct BluetoothStylusSnapshot: Equatable {
     let connected: Bool
+    let attached: Bool
     let name: String
     let soc: Int?
     let charging: Bool
@@ -156,10 +157,10 @@ struct PenChargerState: Equatable {
         var soc: Int? = nil
         if let rawObj = penDefaults.object(forKey: "SOC") as? NSNumber {
             let v = rawObj.intValue
-            if v >= 1 && v <= 100 { soc = v }
+            if v >= 0 && v <= 100 { soc = v }
         }
         let charging = penDefaults.bool(forKey: "Charging")
-        return BluetoothStylusSnapshot(connected: true, name: name, soc: soc, charging: charging)
+        return BluetoothStylusSnapshot(connected: connected, attached: attached, name: name, soc: soc, charging: charging)
     }
 
     static func readBluetoothStylus(matching penName: String, suiteName: String = "org.piano.pen") -> BluetoothStylusSnapshot? {
@@ -167,40 +168,52 @@ struct PenChargerState: Equatable {
         if let blob = IOPSCopyPowerSourcesByType(4)?.takeRetainedValue(),
            let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] {
             let needle = penName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var fuzzyCandidate: BluetoothStylusSnapshot? = nil
             for ps in list {
                 guard let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any],
                       let name = desc["Name"] as? String else {
                     continue
                 }
                 let lower = name.lowercased()
-                let matched = (!needle.isEmpty && lower == needle) ||
-                              xiaomiPenKeywords.contains(where: { lower.contains($0) })
-                guard matched else { continue }
+                let isExact = !needle.isEmpty && lower == needle
+                let isFuzzy = xiaomiPenKeywords.contains(where: { lower.contains($0) })
+                guard isExact || isFuzzy else { continue }
 
                 var soc: Int? = nil
                 if let cap = desc["Current Capacity"] as? NSNumber {
                     let v = cap.intValue
-                    if v >= 1 && v <= 100 {
+                    if v >= 0 && v <= 100 {
                         soc = v
                     }
                 }
                 let isCharging = (desc["Is Charging"] as? Bool) ??
                                  ((desc["Is Charging"] as? NSNumber)?.boolValue ?? false)
-                return BluetoothStylusSnapshot(connected: true, name: name, soc: soc, charging: isCharging)
+                let snap = BluetoothStylusSnapshot(connected: true, attached: isCharging, name: name, soc: soc, charging: isCharging)
+                if isExact {
+                    return snap
+                }
+                if fuzzyCandidate == nil {
+                    fuzzyCandidate = snap
+                }
+            }
+            if let fuzzy = fuzzyCandidate {
+                return fuzzy
             }
         }
         return readDaemonStylus(suiteName: suiteName)
     }
 
-    static func readBluetoothBattery(matching penName: String) -> Int? {
-        readBluetoothStylus(matching: penName)?.soc
+    static func readBluetoothBattery(matching penName: String, suiteName: String = "org.piano.pen") -> Int? {
+        readBluetoothStylus(matching: penName, suiteName: suiteName)?.soc
     }
 
     static func resolveFromBluetooth(_ bt: BluetoothStylusSnapshot, settings: BannerSettings = .load()) -> PenChargerState {
         let name = settings.customPenName.isEmpty ? bt.name : settings.customPenName
         let isFull = (bt.soc == 100)
+        // Without PianoPenCharger kext, treat magnetic attach as true only when the
+        // daemon explicitly reports Attached or active wireless charging is detected.
         return PenChargerState(
-            attached: bt.connected,
+            attached: bt.attached || bt.charging,
             mislocated: false,
             charging: bt.charging && !isFull,
             full: isFull,
@@ -220,9 +233,10 @@ struct PenChargerState: Equatable {
                 if settings.customPenName.isEmpty, let name = stateDict["Name"] as? String, !name.isEmpty {
                     penName = name
                 }
-                if let v = (stateDict["SOC"] as? NSNumber)?.intValue, v >= 1 && v <= 100 {
+                if let v = (stateDict["SOC"] as? NSNumber)?.intValue, v >= 0 && v <= 100 {
                     daemonSOC = v
                 }
+                daemonCharging = (stateDict["Charging"] as? Bool) ?? ((stateDict["Charging"] as? NSNumber)?.boolValue ?? false)
             } else {
                 // Flat keys published by piano-pen-daemon (org.piano.pen)
                 if settings.customPenName.isEmpty, let name = penDefaults.string(forKey: "Name"), !name.isEmpty {
@@ -230,7 +244,7 @@ struct PenChargerState: Equatable {
                 }
                 if let rawObj = penDefaults.object(forKey: "SOC") as? NSNumber {
                     let v = rawObj.intValue
-                    if v >= 1 && v <= 100 { daemonSOC = v }
+                    if v >= 0 && v <= 100 { daemonSOC = v }
                 }
                 daemonCharging = penDefaults.bool(forKey: "Charging")
             }
@@ -240,7 +254,7 @@ struct PenChargerState: Equatable {
         }
 
         let chargerSOC = raw.chargerSOC
-        let btInfo = readBluetoothStylus(matching: penName)
+        let btInfo = readBluetoothStylus(matching: penName, suiteName: settings.penDefaultsSuite)
         let btSOC = btInfo?.soc ?? daemonSOC
         if settings.customPenName.isEmpty, let btName = btInfo?.name, !btName.isEmpty {
             penName = btName
@@ -284,7 +298,7 @@ struct PenChargerState: Equatable {
         if let raw = ChargerReader.shared.readFast() {
             return resolveFull(from: raw, settings: settings)
         }
-        if let bt = readBluetoothStylus(matching: settings.customPenName.isEmpty ? settings.stylusModel.shortName : settings.customPenName) {
+        if let bt = readBluetoothStylus(matching: settings.customPenName.isEmpty ? settings.stylusModel.shortName : settings.customPenName, suiteName: settings.penDefaultsSuite) {
             return resolveFromBluetooth(bt, settings: settings)
         }
         return nil

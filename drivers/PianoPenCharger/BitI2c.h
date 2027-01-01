@@ -55,7 +55,7 @@ class BitI2c {
     return stop() == I2c::ok;
   }
 
-  // Read-only address probe: START, address+R, STOP (no write payload).
+  // Read-only address probe: START, address+R, reads 1 byte with NACK, STOP.
   I2c probe(uint8_t address)
   {
     uint8_t dummy = 0;
@@ -72,6 +72,9 @@ class BitI2c {
   I2c run(uint8_t address, const uint8_t *w, unsigned wn, uint8_t *r, unsigned rn)
   {
     failedByte = 0;
+    if (address > 0x7fu) return I2c::badParam;
+    if ((wn > 0 && !w) || (rn > 0 && !r)) return I2c::badParam;
+    if (!io_.sda || !io_.scl || !io_.readSda || !io_.readScl || !io_.delayUs) return I2c::badParam;
     if ((!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx)) && !recover()) return I2c::busBusy;
     const I2c result = transfer(address, w, wn, r, rn);
     const I2c end = stop();

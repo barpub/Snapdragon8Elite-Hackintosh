@@ -205,15 +205,15 @@ inline void putLe32(uint8_t *p, uint32_t v)
 
 inline I2c readBlock(BitI2c &i2c, uint16_t reg, uint8_t *out, uint8_t len)
 {
-  if (!out || len == 0) return I2c::badParam;
+  if (!out || len == 0 || len > 16u) return I2c::badParam;
   const uint16_t alignedAddr = uint16_t(reg & 0xfffcu);
-  const uint8_t offset = uint8_t(reg & 3u);
-  const uint8_t rawLen = uint8_t((offset + len + 3u) & ~3u);
-  if (rawLen > kMaxAlignedBytes) return I2c::badParam;
+  const size_t offset = size_t(reg & 3u);
+  const size_t rawLen = (offset + size_t(len) + 3u) & ~size_t(3u);
+  if (rawLen == 0 || rawLen > kMaxAlignedBytes || offset + size_t(len) > rawLen) return I2c::badParam;
 
   uint8_t addrBuf[2] = {uint8_t(alignedAddr >> 8), uint8_t(alignedAddr & 0xffu)};
   uint8_t tmp[kMaxAlignedBytes] = {};
-  const I2c rc = i2c.writeRead(kSc96231Addr, addrBuf, 2, tmp, rawLen);
+  const I2c rc = i2c.writeRead(kSc96231Addr, addrBuf, 2, tmp, unsigned(rawLen));
   if (rc != I2c::ok) return rc;
   for (uint8_t i = 0; i < len; ++i) out[i] = tmp[offset + i];
   return I2c::ok;
@@ -221,22 +221,22 @@ inline I2c readBlock(BitI2c &i2c, uint16_t reg, uint8_t *out, uint8_t len)
 
 inline I2c writeBlock(BitI2c &i2c, uint16_t reg, const uint8_t *in, uint8_t len)
 {
-  if (!in || len == 0) return I2c::badParam;
+  if (!in || len == 0 || len > 16u) return I2c::badParam;
   const uint16_t alignedAddr = uint16_t(reg & 0xfffcu);
-  const uint8_t offset = uint8_t(reg & 3u);
-  const uint8_t rawLen = uint8_t((offset + len + 3u) & ~3u);
-  if (rawLen > kMaxAlignedBytes) return I2c::badParam;
+  const size_t offset = size_t(reg & 3u);
+  const size_t rawLen = (offset + size_t(len) + 3u) & ~size_t(3u);
+  if (rawLen == 0 || rawLen > kMaxAlignedBytes || offset + size_t(len) > rawLen) return I2c::badParam;
 
   uint8_t frame[2 + kMaxAlignedBytes] = {};
   frame[0] = uint8_t(alignedAddr >> 8);
   frame[1] = uint8_t(alignedAddr & 0xffu);
 
-  if (offset != 0 || rawLen != len) {
-    const I2c rrc = i2c.writeRead(kSc96231Addr, frame, 2, frame + 2, rawLen);
+  if (offset != 0 || rawLen != size_t(len)) {
+    const I2c rrc = i2c.writeRead(kSc96231Addr, frame, 2, frame + 2, unsigned(rawLen));
     if (rrc != I2c::ok) return rrc;
   }
   for (uint8_t i = 0; i < len; ++i) frame[2 + offset + i] = in[i];
-  return i2c.write(kSc96231Addr, frame, size_t(2u) + rawLen);
+  return i2c.write(kSc96231Addr, frame, unsigned(size_t(2u) + rawLen));
 }
 
 inline bool checkI2c(BitI2c &i2c, void (*delayUs)(void *, unsigned) = nullptr, void *ctx = nullptr)
@@ -258,12 +258,14 @@ inline bool setTxEnable(BitI2c &i2c, bool enable)
 
 inline bool readAndClearIrq(BitI2c &i2c, uint32_t &statusOut)
 {
+  statusOut = 0;
   uint8_t buf[4] = {};
   if (readBlock(i2c, kRegTxInt, buf, 4) != I2c::ok) return false;
   statusOut = le32(buf);
   if (statusOut != 0) {
-    // Write back the read interrupt mask to clear latched TX IRQs.
-    (void)writeBlock(i2c, kRegTxClrInt, buf, 4);
+    // Write back the read interrupt mask to clear latched TX IRQs; propagate clear failure
+    // while keeping statusOut populated so callers never miss FOD/fault bits.
+    return writeBlock(i2c, kRegTxClrInt, buf, 4) == I2c::ok;
   }
   return true;
 }

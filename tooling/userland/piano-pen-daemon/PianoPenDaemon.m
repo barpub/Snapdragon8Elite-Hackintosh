@@ -56,12 +56,24 @@ static const uint8_t kCmdPadScreenOff[]     = {0x61, 0x01, 0x00};
 static const uint8_t kRespDisconnectAck[]   = {0xD8, 0x00};
 static const uint8_t kRespErrorAck[]        = {0xDD, 0x00};
 
-static volatile sig_atomic_t gShouldExit = 0;
+static dispatch_source_t gSigIntSource = nil;
+static dispatch_source_t gSigTermSource = nil;
 
-static void handleSignal(int sig) {
-    (void)sig;
-    gShouldExit = 1;
-    CFRunLoopStop(CFRunLoopGetMain());
+static void installAsyncSafeSignals(void) {
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    dispatch_queue_t q = dispatch_get_main_queue();
+    gSigIntSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, q);
+    dispatch_source_set_event_handler(gSigIntSource, ^{
+        CFRunLoopStop(CFRunLoopGetMain());
+    });
+    dispatch_resume(gSigIntSource);
+
+    gSigTermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, q);
+    dispatch_source_set_event_handler(gSigTermSource, ^{
+        CFRunLoopStop(CFRunLoopGetMain());
+    });
+    dispatch_resume(gSigTermSource);
 }
 
 static BOOL isXiaomiStylusName(NSString *name) {
@@ -114,6 +126,7 @@ static NSString *hexString(NSData *data) {
 @property (nonatomic, assign) BOOL mislocated;
 @property (nonatomic, assign) BOOL charging;
 @property (nonatomic, assign) BOOL full;
+@property (nonatomic, assign) BOOL chargerSocValid;
 @property (nonatomic, assign) NSInteger chargerSoc;
 @property (nonatomic, assign) NSUInteger bleConnectSeq;
 @property (nonatomic, copy, nullable) NSString *penMac;
@@ -135,7 +148,13 @@ static PianoPenSnapshot *readChargerSnapshot(io_service_t svc) {
         snap.mislocated = [dict[@"Mislocated"] boolValue];
         snap.charging = [dict[@"Charging"] boolValue];
         snap.full = [dict[@"Full"] boolValue];
-        snap.chargerSoc = [dict[@"PenSOC"] integerValue];
+        NSInteger rawSoc = [dict[@"PenSOC"] integerValue];
+        if (dict[@"PenSocValid"] != nil) {
+            snap.chargerSocValid = [dict[@"PenSocValid"] boolValue];
+        } else {
+            snap.chargerSocValid = (rawSoc > 0);
+        }
+        snap.chargerSoc = rawSoc;
         snap.bleConnectSeq = [dict[@"BleConnectSeq"] unsignedIntegerValue];
         if ([dict[@"PenMAC"] isKindOfClass:[NSString class]]) {
             snap.penMac = normalizeMac(dict[@"PenMAC"]);
@@ -179,15 +198,19 @@ static PianoPenSnapshot *readChargerSnapshot(io_service_t svc) {
 @property (nonatomic, assign) NSInteger bleSoc;
 @property (nonatomic, assign) NSInteger lastPublishedSoc;
 @property (nonatomic, assign) NSUInteger lastBleConnectSeq;
+@property (nonatomic, assign) NSUInteger dockRetryCount;
 @property (nonatomic, assign) NSTimeInterval lastConnectAttempt;
+@property (nonatomic, strong, nullable) dispatch_source_t dockRetryTimer;
 @property (nonatomic, strong) PianoPenSnapshot *lastCharger;
 
 - (void)start;
 - (void)stop;
 - (void)handleChargerUpdated;
 - (void)attachChargerService:(io_service_t)svc;
-- (void)handleSystemSleep;
+- (void)handleSystemSleepWithNotification:(long)notificationID;
 - (void)handleSystemWake;
+- (void)scheduleDockReconnectRetry;
+- (void)cancelDockReconnectRetry;
 @end
 
 static void onChargerInterest(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
@@ -227,8 +250,7 @@ static void onSystemPowerEvent(void *refcon, io_service_t service, natural_t mes
             IOAllowPowerChange(daemon.rootPowerDomain, (long)messageArgument);
             break;
         case kIOMessageSystemWillSleep:
-            [daemon handleSystemSleep];
-            IOAllowPowerChange(daemon.rootPowerDomain, (long)messageArgument);
+            [daemon handleSystemSleepWithNotification:(long)messageArgument];
             break;
         case kIOMessageSystemHasPoweredOn:
             [daemon handleSystemWake];
@@ -302,6 +324,7 @@ static void onSystemPowerEvent(void *refcon, io_service_t service, natural_t mes
 
 - (void)stop {
     [self stopBoundedScan];
+    [self cancelDockReconnectRetry];
     if (self.chargerPollFallback) {
         dispatch_source_cancel(self.chargerPollFallback);
         self.chargerPollFallback = nil;
@@ -439,12 +462,55 @@ static void onSystemPowerEvent(void *refcon, io_service_t service, natural_t mes
     [self sendMiPPBytes:kCmdReadChargerState length:sizeof(kCmdReadChargerState) label:@"READ_CHARGER_STATE"];
 }
 
-- (void)handleSystemSleep {
+- (void)handleSystemSleepWithNotification:(long)notificationID {
+    [self stopBoundedScan];
+    [self cancelDockReconnectRetry];
     if (self.mippReady) {
         [self sendMiPPBytes:kCmdPadScreenOff length:sizeof(kCmdPadScreenOff) label:@"PAD_SCREEN_OFF"];
         [self sendMiPPBytes:kCmdForceSleepEnter length:sizeof(kCmdForceSleepEnter) label:@"FORCE_SLEEP_ENTER"];
+        // Allow up to 150 ms for CoreBluetooth to flush queued MiPP sleep writes before suspending.
+        io_connect_t domain = self.rootPowerDomain;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            if (domain != IO_OBJECT_NULL) {
+                IOAllowPowerChange(domain, notificationID);
+            }
+        });
+        return;
     }
-    [self stopBoundedScan];
+    if (self.rootPowerDomain != IO_OBJECT_NULL) {
+        IOAllowPowerChange(self.rootPowerDomain, notificationID);
+    }
+}
+
+- (void)cancelDockReconnectRetry {
+    if (self.dockRetryTimer) {
+        dispatch_source_cancel(self.dockRetryTimer);
+        self.dockRetryTimer = nil;
+    }
+}
+
+- (void)scheduleDockReconnectRetry {
+    if (self.bleConnected || !self.lastCharger.attached) return;
+    if (self.dockRetryCount >= 4) return;
+    [self cancelDockReconnectRetry];
+    const uint64_t delaySec = (uint64_t)(2u << self.dockRetryCount);  // 2s, 4s, 8s, 16s bounded backoff
+    self.dockRetryCount += 1;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER, (uint64_t)(0.5 * NSEC_PER_SEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(t, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf cancelDockReconnectRetry];
+        if (!strongSelf.bleConnected && strongSelf.lastCharger.attached) {
+            [strongSelf log:@"retrying BLE connect while docked (attempt %lu)", (unsigned long)strongSelf.dockRetryCount];
+            [strongSelf requestMagneticConnect];
+        }
+    });
+    dispatch_resume(t);
+    self.dockRetryTimer = t;
 }
 
 - (void)handleSystemWake {
@@ -658,6 +724,8 @@ static void onSystemPowerEvent(void *refcon, io_service_t service, natural_t mes
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
     (void)central;
     self.bleConnected = YES;
+    self.dockRetryCount = 0;
+    [self cancelDockReconnectRetry];
     [self log:@"connected to %@; discovering GATT services", peripheral.name ?: self.penName];
     if (self.dumpGattMode) {
         [peripheral discoverServices:nil];
@@ -665,6 +733,18 @@ static void onSystemPowerEvent(void *refcon, io_service_t service, natural_t mes
         [peripheral discoverServices:@[kMiPPServiceUUID, kBatteryServiceUUID, kDeviceInfoServiceUUID, kHidServiceUUID]];
     }
     [self publishUserDefaults];
+}
+
+- (void)centralManager:(CBCentralManager *)central
+didFailToConnectPeripheral:(CBPeripheral *)peripheral
+                     error:(NSError *)error {
+    (void)central;
+    (void)peripheral;
+    self.bleConnected = NO;
+    self.mippReady = NO;
+    [self log:@"connect failed (%@)", error ? error.localizedDescription : @"unknown"];
+    [self publishUserDefaults];
+    [self scheduleDockReconnectRetry];
 }
 
 - (void)centralManager:(CBCentralManager *)central
@@ -679,6 +759,9 @@ didDisconnectPeripheral:(CBPeripheral *)peripheral
     self.mippCharging = NO;
     [self log:@"disconnected (%@)", error ? error.localizedDescription : @"clean"];
     [self publishUserDefaults];
+    if (self.lastCharger.attached) {
+        [self scheduleDockReconnectRetry];
+    }
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
@@ -784,7 +867,7 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
 // Unified org.piano.pen UserDefaults publication (read by PianoPencilBanner)
 // -----------------------------------------------------------------------------
 - (void)publishUserDefaults {
-    NSInteger effectiveSoc = self.lastCharger.chargerSoc > 0 ? self.lastCharger.chargerSoc
+    NSInteger effectiveSoc = self.lastCharger.chargerSocValid ? self.lastCharger.chargerSoc
                            : (self.bleSoc >= 0 ? self.bleSoc : -1);
     BOOL effectiveCharging = self.lastCharger.charging || self.mippCharging;
 
@@ -872,17 +955,14 @@ int main(int argc, const char *argv[]) {
             }
         }
 
-        signal(SIGINT, handleSignal);
-        signal(SIGTERM, handleSignal);
+        installAsyncSafeSignals();
 
         PianoPenDaemon *daemon = [[PianoPenDaemon alloc] init];
         daemon.dumpGattMode = dumpGatt;
         daemon.verbose = verbose;
         [daemon start];
 
-        while (!gShouldExit) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 60.0, false);
-        }
+        CFRunLoopRun();
 
         [daemon stop];
     }

@@ -67,6 +67,8 @@ struct HardwareOps {
   void (*setReverseTxOn)(void *ctx, bool on) = nullptr;
   void (*setReverseBoost)(void *ctx, bool on) = nullptr;
   void (*setLpMode)(void *ctx, bool lowPower) = nullptr;
+  // Optional hold delay used only during emergency/suspend synchronous teardown.
+  void (*delayMs)(void *ctx, unsigned ms) = nullptr;
 };
 
 // Published directly as the IORegistry "PenCharger" dictionary.
@@ -110,6 +112,7 @@ class PenChargerSession {
     txStageSinceMs_ = 0;
     lastDataPollMs_ = 0;
     txArmedForAttach_ = false;
+    pendingFault_ = false;
     chsUpdated_ = false;
     rxDetected_ = false;
     macAnnouncedForAttach_ = false;
@@ -131,11 +134,19 @@ class PenChargerSession {
     if (trackingAligned_ || trackingMislocated_ || trackingClear_) return 20u;
     if (st_.phase == Phase::TxBootWait || st_.phase == Phase::TxCooldown) return 20u;
     if (st_.phase == Phase::TxActive) {
-      if (lastDataPollMs_ == 0 || nowMs < lastDataPollMs_) return 50u;
-      const uint64_t elapsed = nowMs - lastDataPollMs_;
-      if (elapsed >= cfg_.dataPollMs) return 20u;
-      const uint64_t rem = cfg_.dataPollMs - elapsed;
-      return rem > 2500u ? 2500u : uint32_t(rem);
+      uint32_t wait = cfg_.dataPollMs;
+      if (lastDataPollMs_ == 0 || nowMs < lastDataPollMs_) {
+        wait = 50u;
+      } else {
+        const uint64_t elapsed = nowMs - lastDataPollMs_;
+        wait = elapsed >= cfg_.dataPollMs ? 20u : uint32_t(cfg_.dataPollMs - elapsed);
+      }
+      if (!rxDetected_ && cfg_.ssTimeoutMs > 0) {
+        const uint64_t ssElapsed = nowMs >= txStageSinceMs_ ? (nowMs - txStageSinceMs_) : 0;
+        const uint32_t ssRem = ssElapsed >= cfg_.ssTimeoutMs ? 20u : uint32_t(cfg_.ssTimeoutMs - ssElapsed);
+        if (ssRem < wait) wait = ssRem;
+      }
+      return wait > 2500u ? 2500u : wait;
     }
     return cfg_.idlePollMs;
   }
@@ -164,7 +175,11 @@ class PenChargerSession {
            prev.phase != st_.phase ||
            prev.txVoutMv != st_.txVoutMv ||
            prev.txIoutMa != st_.txIoutMa ||
-           prev.txSs != st_.txSs;
+           prev.txTdie != st_.txTdie ||
+           prev.txSs != st_.txSs ||
+           prev.lastIrqMask != st_.lastIrqMask ||
+           prev.hallMask != st_.hallMask ||
+           prev.fullSocStreak != st_.fullSocStreak;
   }
 
   void suspend(uint64_t nowMs)
@@ -172,6 +187,7 @@ class PenChargerSession {
     if (st_.phase == Phase::Suspended) return;
     forceTxOffNow();
     st_.charging = false;
+    pendingFault_ = false;
     st_.phase = Phase::Suspended;
     txStageSinceMs_ = nowMs;
   }
@@ -179,7 +195,20 @@ class PenChargerSession {
   void resume(uint64_t nowMs)
   {
     if (st_.phase != Phase::Suspended) return;
+    // Clear stale dock/TX state so a pen removed while asleep can never trigger
+    // TX enable before fresh attach debouncing confirms physical presence.
     resetDebounce();
+    st_.attached = false;
+    st_.mislocated = false;
+    st_.placeError = PlaceError::None;
+    st_.charging = false;
+    st_.full = false;
+    st_.fullSocStreak = 0;
+    txArmedForAttach_ = false;
+    pendingFault_ = false;
+    chsUpdated_ = false;
+    rxDetected_ = false;
+    macAnnouncedForAttach_ = false;
     st_.phase = cfg_.allowTxControl ? Phase::Running : Phase::Survey;
     txStageSinceMs_ = nowMs;
   }
@@ -217,11 +246,16 @@ class PenChargerSession {
     if (hall.ppeError()) {
       trackingAligned_ = false;
       trackingClear_ = false;
+      if (st_.mislocated && st_.placeError == PlaceError::Hall) {
+        trackingMislocated_ = false;
+        return;
+      }
       if (!trackingMislocated_) {
         trackingMislocated_ = true;
         mislocatedSinceMs_ = nowMs;
       }
       if (nowMs - mislocatedSinceMs_ >= cfg_.mislocatedDebounceMs) {
+        trackingMislocated_ = false;
         triggerMislocated(nowMs, PlaceError::Hall);
       }
       return;
@@ -232,37 +266,47 @@ class PenChargerSession {
       trackingClear_ = false;
       // If SS-based mislocation already tripped for this placement, stay mislocated
       // until the user lifts and re-docks the pen.
-      if (st_.mislocated && st_.placeError == PlaceError::SignalStrength) return;
-
+      if (st_.mislocated && st_.placeError == PlaceError::SignalStrength) {
+        trackingAligned_ = false;
+        return;
+      }
+      if (st_.attached) {
+        trackingAligned_ = false;
+        return;
+      }
       if (!trackingAligned_) {
         trackingAligned_ = true;
         alignedSinceMs_ = nowMs;
       }
       if (nowMs - alignedSinceMs_ >= cfg_.attachDebounceMs) {
-        if (!st_.attached) {
-          st_.attached = true;
-          st_.mislocated = false;
-          st_.placeError = PlaceError::None;
-          st_.full = false;
-          st_.fullSocStreak = 0;
-          chsUpdated_ = false;
-          rxDetected_ = false;
-          macAnnouncedForAttach_ = false;
-          ++st_.attachTransitions;
-          txArmedForAttach_ = true;
-        }
+        trackingAligned_ = false;
+        st_.attached = true;
+        st_.mislocated = false;
+        st_.placeError = PlaceError::None;
+        st_.full = false;
+        st_.fullSocStreak = 0;
+        chsUpdated_ = false;
+        rxDetected_ = false;
+        macAnnouncedForAttach_ = false;
+        ++st_.attachTransitions;
+        txArmedForAttach_ = true;
       }
       return;
     }
 
-    // All Hall sensors inactive -> debounce detach.
+    // All Hall sensors inactive -> debounce detach (zero steady-state tracking once detached).
     trackingAligned_ = false;
     trackingMislocated_ = false;
+    if (!st_.attached && !st_.mislocated) {
+      trackingClear_ = false;
+      return;
+    }
     if (!trackingClear_) {
       trackingClear_ = true;
       clearSinceMs_ = nowMs;
     }
     if (nowMs - clearSinceMs_ >= cfg_.detachDebounceMs) {
+      trackingClear_ = false;
       st_.attached = false;
       st_.mislocated = false;
       st_.placeError = PlaceError::None;
@@ -270,6 +314,7 @@ class PenChargerSession {
       st_.full = false;
       st_.penSoc = 0;
       st_.penSocValid = false;
+      st_.penMac = {};
       st_.txVoutMv = 0;
       st_.txIoutMa = 0;
       st_.txTdie = 0;
@@ -308,17 +353,17 @@ class PenChargerSession {
 
     case Phase::TxBootWait:
       if (!wantTx) {
-        beginCooldown(nowMs);
+        beginCooldown(nowMs, false);
       } else if (nowMs - txStageSinceMs_ >= cfg_.boostSettleMs) {
-        // SC96231 rail is up: verify I2C health and send kCmdEnterTx (0x00080000).
-        const bool i2cOk = !hw_.checkI2c || hw_.checkI2c(hw_.ctx);
+        // SC96231 rail is up: require real checkI2c & setTxEnable callbacks to succeed.
+        const bool i2cOk = hw_.checkI2c && hw_.checkI2c(hw_.ctx);
         st_.i2cAck = i2cOk;
-        const bool cmdOk = i2cOk && (!hw_.setTxEnable || hw_.setTxEnable(hw_.ctx, true));
+        const bool cmdOk = i2cOk && hw_.setTxEnable && hw_.setTxEnable(hw_.ctx, true);
         if (!cmdOk) {
           ++st_.txFaultCount;
           txArmedForAttach_ = false;
-          beginCooldown(nowMs);
-          st_.phase = Phase::Fault;
+          // Complete TxCooldown (boost LOW -> hold -> txon LOW -> lp ON) before Fault!
+          beginCooldown(nowMs, true);
           break;
         }
         ++st_.txEnableCount;
@@ -331,7 +376,7 @@ class PenChargerSession {
 
     case Phase::TxActive:
       if (!wantTx) {
-        stopTxAndCooldown(nowMs);
+        stopTxAndCooldown(nowMs, false);
         break;
       }
       serviceActiveTx(nowMs, hall);
@@ -342,7 +387,12 @@ class PenChargerSession {
       if (nowMs - txStageSinceMs_ >= cfg_.txOffHoldMs) {
         setTx(false);
         setLp(true);
-        st_.phase = Phase::Running;
+        if (pendingFault_) {
+          pendingFault_ = false;
+          st_.phase = st_.attached ? Phase::Fault : Phase::Running;
+        } else {
+          st_.phase = Phase::Running;
+        }
       }
       break;
 
@@ -360,29 +410,31 @@ class PenChargerSession {
   void serviceActiveTx(uint64_t nowMs, const HallSnapshot &hall)
   {
     bool needDataRead = false;
+    bool periodicTick = false;
 
     // 1. Handle SC96231 TX interrupt immediately when rx-int is asserted.
     if (hall.rxInt && hw_.readAndClearIrq) {
       uint32_t irq = 0;
-      if (hw_.readAndClearIrq(hw_.ctx, &irq) && irq != 0) {
+      const bool irqOk = hw_.readAndClearIrq(hw_.ctx, &irq);
+      // Even if clearing the IRQ failed, inspect non-zero irq bits so FOD is never missed!
+      if (irq != 0) {
         st_.lastIrqMask = irq;
         if (irq & (kIrqFod | kIrqGetTx)) {
           ++st_.txFaultCount;
           txArmedForAttach_ = false;
-          stopTxAndCooldown(nowMs);
-          st_.phase = Phase::Fault;
+          stopTxAndCooldown(nowMs, true);
           return;
         }
-        if (irq & kIrqTxDetRx) {
-          rxDetected_ = true;
+        if (irqOk && (irq & kIrqTxDetRx)) {
           uint8_t ss = 0;
           if (hw_.readTxSs && hw_.readTxSs(hw_.ctx, &ss)) {
             st_.txSs = ss;
             if (ss < kTxSsMinValid) {
               triggerMislocated(nowMs, PlaceError::SignalStrength);
-              stopTxAndCooldown(nowMs);
+              stopTxAndCooldown(nowMs, false);
               return;
             }
+            rxDetected_ = true;
           }
         }
         if (irq & kIrqGetRx) {
@@ -403,29 +455,38 @@ class PenChargerSession {
     }
 
     // 2. Stock pen_place_err_check_work: if TX has been active for ssTimeoutMs
-    //    and SS is still 0 (no RX coupling), report Hall placement error.
+    //    and SS is still 0 (no RX coupling), lock SignalStrength mislocation until
+    //    re-dock so we never enter an infinite TX power-cycle loop.
     if (!rxDetected_ && cfg_.ssTimeoutMs > 0 && nowMs - txStageSinceMs_ >= cfg_.ssTimeoutMs) {
       uint8_t ss = 0;
       if (hw_.readTxSs && hw_.readTxSs(hw_.ctx, &ss)) {
         st_.txSs = ss;
-        if (ss == 0) {
-          triggerMislocated(nowMs, PlaceError::Hall);
-          stopTxAndCooldown(nowMs);
+        if (ss < kTxSsMinValid) {
+          triggerMislocated(nowMs, PlaceError::SignalStrength);
+          stopTxAndCooldown(nowMs, false);
           return;
         }
         rxDetected_ = true;
+      } else {
+        triggerMislocated(nowMs, PlaceError::SignalStrength);
+        stopTxAndCooldown(nowMs, false);
+        return;
       }
     }
 
     // 3. Periodic 2.5 s pen telemetry read (or immediate on CHS_UPDATE / BLE_CONNECT).
-    if (!needDataRead && nowMs - lastDataPollMs_ >= cfg_.dataPollMs) {
+    if (nowMs - lastDataPollMs_ >= cfg_.dataPollMs) {
+      periodicTick = true;
       needDataRead = true;
     }
     if (!needDataRead || !hw_.readTelemetry) return;
 
-    lastDataPollMs_ = nowMs;
+    if (periodicTick) lastDataPollMs_ = nowMs;
     ChargerTelemetry t{};
-    if (!hw_.readTelemetry(hw_.ctx, chsUpdated_, &t) || !t.valid) return;
+    if (!hw_.readTelemetry(hw_.ctx, chsUpdated_, &t) || !t.valid) {
+      if (periodicTick) st_.fullSocStreak = 0;
+      return;
+    }
 
     st_.txVoutMv = t.voutMv;
     st_.txIoutMa = t.ioutMa;
@@ -448,9 +509,9 @@ class PenChargerSession {
 
     // Stock mca_wireless_rev_pen_data_handle_work full-battery cutoff:
     //   - immediate cutoff when SC96231 Full bit (0x01d0 bit 7) is set
-    //   - OR when pen_soc == 100 for 18 consecutive ticks
+    //   - OR when pen_soc == 100 for 18 consecutive periodic 2.5s ticks
     bool shouldCutoffFull = t.full;
-    if (!shouldCutoffFull) {
+    if (!shouldCutoffFull && periodicTick) {
       if (t.socValid && t.penSoc == 100u) {
         ++st_.fullSocStreak;
         if (st_.fullSocStreak >= cfg_.fullCutoffTicks) {
@@ -466,23 +527,24 @@ class PenChargerSession {
       st_.charging = false;
       st_.fullSocStreak = 0;
       txArmedForAttach_ = false;
-      stopTxAndCooldown(nowMs);
+      stopTxAndCooldown(nowMs, false);
     }
   }
 
-  void stopTxAndCooldown(uint64_t nowMs)
+  void stopTxAndCooldown(uint64_t nowMs, bool enterFaultAfter)
   {
     if (hw_.setTxEnable && st_.i2cAck) {
       (void)hw_.setTxEnable(hw_.ctx, false);
     }
     st_.charging = false;
-    beginCooldown(nowMs);
+    beginCooldown(nowMs, enterFaultAfter);
   }
 
-  void beginCooldown(uint64_t nowMs)
+  void beginCooldown(uint64_t nowMs, bool enterFaultAfter)
   {
     // Stock teardown order: reverse-boost LOW first, hold, then reverse-txon LOW.
     setBoost(false);
+    pendingFault_ = enterFaultAfter;
     st_.phase = Phase::TxCooldown;
     txStageSinceMs_ = nowMs;
   }
@@ -493,30 +555,34 @@ class PenChargerSession {
     if (st_.phase == Phase::TxActive && hw_.setTxEnable && st_.i2cAck) {
       (void)hw_.setTxEnable(hw_.ctx, false);
     }
+    const bool hadBoost = st_.txBoostOn;
     setBoost(false);
+    if (hadBoost && hw_.delayMs && cfg_.txOffHoldMs > 0) {
+      hw_.delayMs(hw_.ctx, cfg_.txOffHoldMs);
+    }
     setTx(false);
     setLp(true);
   }
 
   void setBoost(bool on)
   {
-    if (st_.txBoostOn == on) return;
+    if (!hw_.setReverseBoost || st_.txBoostOn == on) return;
     st_.txBoostOn = on;
-    if (hw_.setReverseBoost) hw_.setReverseBoost(hw_.ctx, on);
+    hw_.setReverseBoost(hw_.ctx, on);
   }
 
   void setTx(bool on)
   {
-    if (st_.txOn == on) return;
+    if (!hw_.setReverseTxOn || st_.txOn == on) return;
     st_.txOn = on;
-    if (hw_.setReverseTxOn) hw_.setReverseTxOn(hw_.ctx, on);
+    hw_.setReverseTxOn(hw_.ctx, on);
   }
 
   void setLp(bool lowPower)
   {
-    if (st_.lpMode == lowPower) return;
+    if (!hw_.setLpMode || st_.lpMode == lowPower) return;
     st_.lpMode = lowPower;
-    if (hw_.setLpMode) hw_.setLpMode(hw_.ctx, lowPower);
+    hw_.setLpMode(hw_.ctx, lowPower);
   }
 
   HardwareOps hw_{};
@@ -533,6 +599,7 @@ class PenChargerSession {
   bool trackingMislocated_ = false;
   bool trackingClear_ = false;
   bool txArmedForAttach_ = false;
+  bool pendingFault_ = false;
   bool chsUpdated_ = false;
   bool rxDetected_ = false;
   bool macAnnouncedForAttach_ = false;

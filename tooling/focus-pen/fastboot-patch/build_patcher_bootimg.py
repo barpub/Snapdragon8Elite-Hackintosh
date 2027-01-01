@@ -21,7 +21,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import re
 import struct
 import sys
 
@@ -53,6 +52,13 @@ def _is_power_of_two(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
+def _lfn_checksum(short_name: bytes) -> int:
+    s = 0
+    for b in short_name:
+        s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+    return s
+
+
 # ---------------------------------------------------------------------------
 # Minimal read-only FAT32 reader (for extracting upstream piano-installer.img)
 # ---------------------------------------------------------------------------
@@ -64,14 +70,29 @@ class Fat32Reader:
         self.bps, self.spc, self.res, self.nfats = struct.unpack_from("<HBHB", image, 11)
         if not _is_power_of_two(self.bps) or self.bps < 512 or self.bps > 4096 or self.spc == 0 or not _is_power_of_two(self.spc):
             raise ValueError(f"Unsupported FAT32 BPB: bps={self.bps}, spc={self.spc}")
+        tot_sec16 = struct.unpack_from("<H", image, 19)[0]
+        tot_sec32 = struct.unpack_from("<I", image, 32)[0]
+        self.total_sectors = tot_sec32 if tot_sec32 != 0 else tot_sec16
         self.spf = struct.unpack_from("<I", image, 36)[0]
+        ext_flags = struct.unpack_from("<H", image, 40)[0]
         self.root_clus = struct.unpack_from("<I", image, 44)[0]
-        self.fat_off = self.res * self.bps
+
+        active_fat = (ext_flags & 0x0F) if (ext_flags & 0x80) else 0
+        if self.nfats == 0 or active_fat >= self.nfats:
+            raise ValueError(f"Invalid FAT32 active FAT {active_fat} (nfats={self.nfats})")
+        self.fat_off = (self.res + active_fat * self.spf) * self.bps
         self.fat_bytes = self.spf * self.bps
-        self.data_off = (self.res + self.nfats * self.spf) * self.bps
+        self.data_sec = self.res + self.nfats * self.spf
+        self.data_off = self.data_sec * self.bps
         self.clus_bytes = self.spc * self.bps
         if self.spf == 0 or self.root_clus < 2 or self.data_off >= len(image):
             raise ValueError("Corrupted FAT32 geometry")
+
+        img_sectors = len(image) // self.bps
+        vol_sectors = min(self.total_sectors, img_sectors) if self.total_sectors > 0 else img_sectors
+        if vol_sectors <= self.data_sec:
+            raise ValueError("FAT32 volume has no data sectors")
+        self.max_cluster = 2 + (vol_sectors - self.data_sec) // self.spc - 1
 
     def _next_cluster(self, c: int) -> int:
         entry_off = self.fat_off + c * 4
@@ -80,52 +101,79 @@ class Fat32Reader:
         return struct.unpack_from("<I", self.img, entry_off)[0] & 0x0FFFFFFF
 
     def _read_chain(self, start_clus: int) -> bytes:
+        if start_clus < 2 or start_clus > self.max_cluster:
+            raise ValueError(f"Invalid FAT32 start cluster {start_clus}")
         out = bytearray()
         c = start_clus
         seen = 0
-        max_clus = max(1, (len(self.img) - self.data_off) // self.clus_bytes + 2)
-        while 2 <= c < 0x0FFFFFF0:
+        max_steps = self.max_cluster
+        while True:
+            if c < 2 or c > self.max_cluster:
+                raise ValueError(f"Invalid FAT32 cluster {c} in chain (valid 2..{self.max_cluster})")
             seen += 1
-            if seen > max_clus:
+            if seen > max_steps:
                 raise ValueError("FAT32 cluster chain cycle detected")
             off = self.data_off + (c - 2) * self.clus_bytes
             if off < self.data_off or off + self.clus_bytes > len(self.img):
                 raise ValueError(f"FAT32 cluster {c} exceeds image bounds")
             out.extend(self.img[off : off + self.clus_bytes])
-            c = self._next_cluster(c)
-        if 0x0FFFFFF0 <= c <= 0x0FFFFFF7:
-            raise ValueError(f"FAT32 reserved/bad cluster value 0x{c:08x}")
-        return bytes(out)
+            nxt = self._next_cluster(c)
+            if 0x0FFFFFF8 <= nxt <= 0x0FFFFFFF:
+                return bytes(out)
+            if nxt < 2 or (0x0FFFFFF0 <= nxt <= 0x0FFFFFF7):
+                raise ValueError(f"FAT32 invalid/free/bad cluster 0x{nxt:08x} in chain")
+            c = nxt
 
     def _list_dir(self, clus: int) -> list[tuple[str, int, int, int]]:
         buf = self._read_chain(clus)
-        lfn_parts: list[tuple[int, str]] = []
+        # Validate LFN chain: LAST flag (0x40), strictly descending seq down to 1, matching checksum.
+        lfn_chunks: list[tuple[int, bytes]] = []
+        lfn_expected_seq = 0
+        lfn_csum = -1
         entries: list[tuple[str, int, int, int]] = []
         for i in range(0, len(buf), 32):
             e = buf[i : i + 32]
             if len(e) < 32 or e[0] == 0x00:
                 break
             if e[0] == 0xE5:
-                lfn_parts.clear()
+                lfn_chunks.clear()
+                lfn_expected_seq = 0
+                lfn_csum = -1
                 continue
             attr = e[11]
             if attr == 0x0F:
-                if e[0] & 0x40:
-                    lfn_parts.clear()
                 seq = e[0] & 0x1F
-                chars = e[1:11] + e[14:26] + e[28:32]
-                lfn_parts.append((seq, chars.decode("utf-16le", errors="replace").rstrip("\uffff\x00")))
+                is_last = (e[0] & 0x40) != 0
+                csum = e[13]
+                raw_u16 = e[1:11] + e[14:26] + e[28:32]
+                if is_last:
+                    lfn_chunks = [(seq, raw_u16)]
+                    lfn_expected_seq = seq - 1
+                    lfn_csum = csum
+                elif seq > 0 and seq == lfn_expected_seq and csum == lfn_csum:
+                    lfn_chunks.append((seq, raw_u16))
+                    lfn_expected_seq = seq - 1
+                else:
+                    lfn_chunks.clear()
+                    lfn_expected_seq = 0
+                    lfn_csum = -1
                 continue
             if attr & 0x08:  # volume label
-                lfn_parts.clear()
+                lfn_chunks.clear()
+                lfn_expected_seq = 0
+                lfn_csum = -1
                 continue
-            if lfn_parts:
-                name = "".join(part for _, part in sorted(lfn_parts))
-                lfn_parts.clear()
+            short_raw = e[:11]
+            if lfn_chunks and lfn_expected_seq == 0 and lfn_csum == _lfn_checksum(short_raw):
+                joined = b"".join(raw for _, raw in sorted(lfn_chunks, key=lambda x: x[0]))
+                name = joined.decode("utf-16le", errors="replace").split("\x00", 1)[0].rstrip("\uffff")
             else:
                 stem = e[:8].decode("ascii", errors="replace").rstrip(" ")
                 ext = e[8:11].decode("ascii", errors="replace").rstrip(" ")
                 name = f"{stem}.{ext}" if ext else stem
+            lfn_chunks.clear()
+            lfn_expected_seq = 0
+            lfn_csum = -1
             if name in (".", ".."):
                 continue
             first_clus = (struct.unpack_from("<H", e, 20)[0] << 16) | struct.unpack_from("<H", e, 26)[0]
@@ -187,13 +235,6 @@ def _make_short_name(name: str, used: set[bytes]) -> bytes:
     raise RuntimeError(f"Could not allocate 8.3 short name for {name!r}")
 
 
-def _lfn_checksum(short_name: bytes) -> int:
-    s = 0
-    for b in short_name:
-        s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
-    return s
-
-
 def _needs_lfn(name: str, short_name: bytes) -> bool:
     stem = short_name[:8].decode("ascii").rstrip(" ")
     ext = short_name[8:11].decode("ascii").rstrip(" ")
@@ -206,9 +247,13 @@ def _encode_dir_entry(name: str, attr: int, first_clus: int, size: int, used: se
     out = bytearray()
     if _needs_lfn(name, sn):
         csum = _lfn_checksum(sn)
-        u16 = name.encode("utf-16le") + b"\x00\x00"
-        while len(u16) % 26 != 0:
-            u16 += b"\xff\xff"
+        u16 = name.encode("utf-16le")
+        # Per Microsoft FAT32 LFN spec: only add NUL terminator + 0xFFFF padding when
+        # name length is not an exact multiple of 13 UTF-16 code units (26 bytes).
+        if len(u16) % 26 != 0:
+            u16 += b"\x00\x00"
+            while len(u16) % 26 != 0:
+                u16 += b"\xff\xff"
         chunks = [u16[i : i + 26] for i in range(0, len(u16), 26)]
         for idx in range(len(chunks) - 1, -1, -1):
             seq = (idx + 1) | (0x40 if idx == len(chunks) - 1 else 0)
@@ -237,13 +282,28 @@ def build_fat32_image(
     reserved = 32
     nfats = 2
 
-    root: dict = {}
+    # Build case-insensitive directory tree (prevents EFI/a vs efi/b conflicts).
+    root: dict[str, tuple[str, dict | bytes]] = {}
     for rel_path, data in sorted(files.items()):
         parts = [p for p in rel_path.strip("/").split("/") if p]
+        if not parts:
+            raise ValueError("Empty path in FAT32 file table")
         cur = root
         for d in parts[:-1]:
-            cur = cur.setdefault(d, {})
-        cur[parts[-1]] = data
+            key = d.lower()
+            if key in cur:
+                existing_name, existing_val = cur[key]
+                if not isinstance(existing_val, dict):
+                    raise ValueError(f"FAT32 case-insensitive path conflict: {d!r} vs file {existing_name!r}")
+                cur = existing_val
+            else:
+                nxt: dict[str, tuple[str, dict | bytes]] = {}
+                cur[key] = (d, nxt)
+                cur = nxt
+        leaf_key = parts[-1].lower()
+        if leaf_key in cur:
+            raise ValueError(f"Duplicate FAT32 path (case-insensitive): {rel_path!r}")
+        cur[leaf_key] = (parts[-1], data)
 
     fat: list[int] = [0x0FFFFFF8, 0x0FFFFFFF]
     clusters: list[bytes] = []  # index 0 corresponds to cluster 2
@@ -281,7 +341,7 @@ def build_fat32_image(
     fat.append(0x0FFFFFFF)
     clusters.append(b"\x00" * clus_bytes)
 
-    def write_dir(node: dict, my_clus: int, parent_clus: int, is_root: bool) -> None:
+    def write_dir(node: dict[str, tuple[str, dict | bytes]], my_clus: int, parent_clus: int, is_root: bool) -> None:
         buf = bytearray()
         used: set[bytes] = set()
         if is_root:
@@ -306,7 +366,7 @@ def build_fat32_image(
                         0,
                     )
                 )
-        for name, val in sorted(node.items()):
+        for _key, (name, val) in sorted(node.items()):
             if isinstance(val, dict):
                 sub_clus = len(fat)
                 fat.append(0x0FFFFFFF)
@@ -343,7 +403,8 @@ def build_fat32_image(
     fsinfo = bytearray(bps)
     struct.pack_into("<I", fsinfo, 0, 0x41615252)
     struct.pack_into("<I", fsinfo, 484, 0x61417272)
-    struct.pack_into("<II", fsinfo, 488, free_clusters, len(fat))
+    nxt_free = len(fat) if free_clusters > 0 else 0xFFFFFFFF
+    struct.pack_into("<II", fsinfo, 488, free_clusters, nxt_free)
     fsinfo[510:512] = b"\x55\xaa"
 
     fat_bytes = bytearray(spf * bps)
@@ -351,11 +412,12 @@ def build_fat32_image(
         struct.pack_into("<I", fat_bytes, idx * 4, val)
 
     img = bytearray()
-    img.extend(bpb)
-    img.extend(fsinfo)
-    img.extend(b"\x00" * (4 * bps))
-    img.extend(bpb)
-    img.extend(b"\x00" * ((reserved - 7) * bps))
+    img.extend(bpb)                       # sector 0: boot sector
+    img.extend(fsinfo)                    # sector 1: FSInfo
+    img.extend(b"\x00" * (4 * bps))       # sectors 2..5
+    img.extend(bpb)                       # sector 6: backup boot sector
+    img.extend(fsinfo)                    # sector 7: backup FSInfo
+    img.extend(b"\x00" * ((reserved - 8) * bps))
     for _ in range(nfats):
         img.extend(fat_bytes)
     for c in clusters:
@@ -434,8 +496,17 @@ log() {{
 
 cleanup_esp() {{
   if [ "$ESP_MOUNTED" = "1" ]; then
-    [ -n "$TOML" ] && rm -f "$TOML.tmp" "$TOML.clean" "$TOML.new" 2>/dev/null || true
-    [ -n "$PDIR" ] && rm -f "$PDIR"/*.tmp 2>/dev/null || true
+    # Remove ONLY temporary files owned by this patcher (never wildcard other files).
+    if [ -n "$TOML" ]; then
+      rm -f "$TOML.fp.tmp" "$TOML.fp.clean" "$TOML.fp.new" "$UX/unixnu.toml.pre-focus-pen.bak.fp.tmp" 2>/dev/null || true
+    fi
+    if [ -n "$PDIR" ]; then
+      rm -f "$PDIR/kernel.macho.fp.tmp" \
+            "$PDIR/kernel.macho.adt.fp.tmp" \
+            "$PDIR/kernel.macho.trustcache.fp.tmp" \
+            "$PDIR/kernel.macho.gpuaddon.fp.tmp" \
+            "$PDIR/piano-focus-pen-macos-arm64.tar.gz.fp.tmp" 2>/dev/null || true
+    fi
     sync || true
     umount /mnt/esp 2>/dev/null || true
     ESP_MOUNTED=0
@@ -497,7 +568,7 @@ PDIR="$UX/Payloads/focus-pen"
 BEGIN='{BEGIN_MARKER}'
 END='{END_MARKER}'
 
-# Strip Focus Pen overlay block; normalizes CRLF and fails closed on unbalanced markers.
+# Strip Focus Pen overlay block; normalizes CRLF, trims trailing blank lines, fails closed on unbalanced markers.
 strip_overlay() {{
   awk -v b="$BEGIN" -v e="$END" '
     {{ sub(/\\r$/, "") }}
@@ -509,18 +580,25 @@ strip_overlay() {{
       if (!skip) {{ bad=1; exit 2 }}
       skip=0; ne++; next
     }}
-    !skip {{ print }}
+    !skip {{ lines[++n] = $0 }}
     END {{
       if (bad || skip || nb != ne) exit 2
+      while (n > 0 && lines[n] == "") n--
+      if (n == 0) exit 3
+      for (i = 1; i <= n; i++) print lines[i]
     }}
   ' "$1" > "$2" || return 1
   [ -s "$2" ] || return 1
 }}
 
+toml_escape() {{
+  printf '%s' "$1" | awk '{{ gsub(/\\\\/, "\\\\\\\\"); gsub(/"/, "\\\\\""); printf "%s", $0 }}'
+}}
+
 if [ "$FOCUS_PEN_ACTION" = "revert" ]; then
   log "Reverting Focus Pen overlay (upstream macOS untouched)..."
-  strip_overlay "$TOML" "$TOML.tmp" || fail_and_reboot "Unbalanced markers or empty unixnu.toml during revert"
-  mv "$TOML.tmp" "$TOML" || fail_and_reboot "Failed to update unixnu.toml"
+  strip_overlay "$TOML" "$TOML.fp.tmp" || fail_and_reboot "Unbalanced markers or empty unixnu.toml during revert"
+  mv "$TOML.fp.tmp" "$TOML" || fail_and_reboot "Failed to update unixnu.toml"
   rm -rf "$PDIR" || fail_and_reboot "Failed to remove Payloads/focus-pen"
   trap - EXIT
   log "Revert complete! Rebooting in 3 seconds..."
@@ -529,25 +607,25 @@ if [ "$FOCUS_PEN_ACTION" = "revert" ]; then
   do_reboot
 fi
 
-strip_overlay "$TOML" "$TOML.clean" || fail_and_reboot "Corrupted or unbalanced Focus Pen markers in unixnu.toml"
-if [ ! -f "$UX/unixnu.toml.pre-focus-pen.bak" ]; then
-  cp "$TOML.clean" "$UX/unixnu.toml.pre-focus-pen.bak" || fail_and_reboot "Failed to write unixnu.toml backup"
-fi
-mkdir -p "$PDIR" || fail_and_reboot "Failed to create $PDIR"
+strip_overlay "$TOML" "$TOML.fp.clean" || fail_and_reboot "Corrupted or unbalanced Focus Pen markers in unixnu.toml"
 
-# Extract upstream macos entry path, initrd, and args cleanly (order-independent, handles CRLF & single/double quotes).
+# Extract upstream macos entry path, initrd, and args cleanly (order-independent, handles CRLF & escaped quotes).
 extract_macos_field() {{
   awk -v want="$1" '
     function flush() {{
       if (in_e && id == "macos" && val != "") {{ print val; found=1; exit }}
     }}
-    function unquote(line,   q, s) {{
+    function unquote(line,   q, i, c, esc, out) {{
       sub(/^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*/, "", line)
       q = substr(line, 1, 1)
-      if (q == "\\"" || q == "'"'"'") {{
-        s = substr(line, 2)
-        sub(q ".*$", "", s)
-        return s
+      if (q != "\\"" && q != "'"'"'") return ""
+      out = ""; esc = 0
+      for (i = 2; i <= length(line); i++) {{
+        c = substr(line, i, 1)
+        if (q == "\\"" && esc) {{ out = out c; esc = 0; continue }}
+        if (q == "\\"" && c == "\\\\") {{ esc = 1; continue }}
+        if (c == q) return out
+        out = out c
       }}
       return ""
     }}
@@ -557,7 +635,7 @@ extract_macos_field() {{
     in_e && /^[[:space:]]*id[[:space:]]*=/ {{ id = unquote($0) }}
     in_e && $0 ~ ("^[[:space:]]*" want "[[:space:]]*=") {{ val = unquote($0) }}
     END {{ if (!found) flush() }}
-  ' "$TOML.clean"
+  ' "$TOML.fp.clean"
 }}
 
 UP_PATH="$(extract_macos_field path)"
@@ -567,19 +645,10 @@ UP_ARGS="$(extract_macos_field args)"
 [ -n "$UP_PATH" ] || UP_PATH="kernel.macho"
 [ -n "$UP_INITRD" ] || UP_INITRD="scratch-data.img"
 
-verify_sha256() {{
-  if [ -z "$2" ]; then return 0; fi
-  if ! command -v sha256sum >/dev/null 2>&1; then
-    log "WARNING: sha256sum unavailable in initrd; skipping checksum for $1"
-    return 0
-  fi
-  GOT="$(sha256sum "$1" | awk '{{print $1}}')"
-  [ "$GOT" = "$2" ] || fail_and_reboot "SHA-256 mismatch for $1 (got $GOT, want $2)"
-}}
-
+# Validate boot-args & build $TOML.fp.new BEFORE touching any existing KC/payload files (transactional safety).
 USE_CUSTOM_KC=0
+UP_BASE=""
 if [ -f /focus-pen-payload/kernel.macho ]; then
-  UP_BASE=""
   if [ -f "$UX/$UP_PATH.adt" ]; then
     UP_BASE="$UX/$UP_PATH"
   elif [ -f "$UX/Payloads/$UP_PATH.adt" ]; then
@@ -588,34 +657,12 @@ if [ -f /focus-pen-payload/kernel.macho ]; then
   if [ -z "$UP_BASE" ] || [ ! -f "$UP_BASE.trustcache" ]; then
     fail_and_reboot "Cannot stage custom KC: missing upstream .adt/.trustcache beside $UP_PATH"
   fi
-  log "Installing Focus Pen KC to Payloads/focus-pen/kernel.macho (upstream untouched)..."
-  cp /focus-pen-payload/kernel.macho "$PDIR/kernel.macho.tmp" || fail_and_reboot "Failed to copy Focus Pen KC"
-  verify_sha256 "$PDIR/kernel.macho.tmp" "${{FOCUS_PEN_KC_SHA256:-}}"
-  mv "$PDIR/kernel.macho.tmp" "$PDIR/kernel.macho" || fail_and_reboot "Failed to commit Focus Pen KC"
-  cp "$UP_BASE.adt" "$PDIR/kernel.macho.adt.tmp" && mv "$PDIR/kernel.macho.adt.tmp" "$PDIR/kernel.macho.adt" || fail_and_reboot "Failed to mirror .adt"
-  cp "$UP_BASE.trustcache" "$PDIR/kernel.macho.trustcache.tmp" && mv "$PDIR/kernel.macho.trustcache.tmp" "$PDIR/kernel.macho.trustcache" || fail_and_reboot "Failed to mirror .trustcache"
-  if [ -f "$UP_BASE.gpuaddon" ]; then
-    cp "$UP_BASE.gpuaddon" "$PDIR/kernel.macho.gpuaddon.tmp" && mv "$PDIR/kernel.macho.gpuaddon.tmp" "$PDIR/kernel.macho.gpuaddon" || fail_and_reboot "Failed to mirror .gpuaddon"
-  else
-    rm -f "$PDIR/kernel.macho.gpuaddon"
-  fi
   USE_CUSTOM_KC=1
-else
-  # Never pair a stale custom KC with a newly upgraded upstream ADT/trustcache.
-  rm -f "$PDIR/kernel.macho" "$PDIR/kernel.macho.adt" "$PDIR/kernel.macho.trustcache" "$PDIR/kernel.macho.gpuaddon"
-fi
-
-if [ -f /focus-pen-payload/piano-focus-pen-macos-arm64.tar.gz ]; then
-  log "Staging macOS Focus Pen userland bundle to Payloads/focus-pen/..."
-  cp /focus-pen-payload/piano-focus-pen-macos-arm64.tar.gz "$PDIR/piano-focus-pen-macos-arm64.tar.gz.tmp" || fail_and_reboot "Failed to copy userland tar"
-  verify_sha256 "$PDIR/piano-focus-pen-macos-arm64.tar.gz.tmp" "${{FOCUS_PEN_USERLAND_SHA256:-}}"
-  mv "$PDIR/piano-focus-pen-macos-arm64.tar.gz.tmp" "$PDIR/piano-focus-pen-macos-arm64.tar.gz" || fail_and_reboot "Failed to commit userland tar"
 fi
 
 KC_PATH="$UP_PATH"
 [ "$USE_CUSTOM_KC" = "1" ] && KC_PATH="Payloads/focus-pen/kernel.macho"
 
-# Strip prior piano-pen-charger* tokens and keep any k27 0066 split selector (piano-boot-args=*) last.
 NEW_ARGS="$(printf '%s\n' "$UP_ARGS" | awk -v add="$FOCUS_PEN_CHARGER_ARGS" '{{
   out=""; sel=""
   for (i=1; i<=NF; i++) {{
@@ -631,22 +678,57 @@ NEW_ARGS="$(printf '%s\n' "$UP_ARGS" | awk -v add="$FOCUS_PEN_CHARGER_ARGS" '{{
 ARG_LEN="$(printf '%s' "$NEW_ARGS" | wc -c)"
 [ "$ARG_LEN" -le 999 ] || fail_and_reboot "Boot args length $ARG_LEN exceeds 999-byte DarwinBoot budget"
 
-{{
-  cat "$TOML.clean"
-  printf '\n%s\n' "$BEGIN"
-  printf '[[entry]]\n'
-  printf 'id = "macos-focus-pen"\n'
-  printf 'title = "macOS (Focus Pen)"\n'
-  printf 'type = "xnu"\n'
-  printf 'path = "%s"\n' "$KC_PATH"
-  printf 'initrd = "%s"\n' "$UP_INITRD"
-  printf 'args = "%s"\n' "$NEW_ARGS"
-  printf '%s\n' "$END"
-}} > "$TOML.new" || fail_and_reboot "Failed to generate updated unixnu.toml"
+ESC_KC="$(toml_escape "$KC_PATH")"
+ESC_INITRD="$(toml_escape "$UP_INITRD")"
+ESC_ARGS="$(toml_escape "$NEW_ARGS")"
 
-[ -s "$TOML.new" ] || fail_and_reboot "Generated unixnu.toml is empty"
-mv "$TOML.new" "$TOML" || fail_and_reboot "Failed to commit updated unixnu.toml"
-rm -f "$TOML.clean"
+# Check cat exit status explicitly so a read error can NEVER produce a truncated unixnu.toml.
+cat "$TOML.fp.clean" > "$TOML.fp.new" || fail_and_reboot "Failed copying clean unixnu.toml"
+printf '\n%s\n[[entry]]\nid = "macos-focus-pen"\ntitle = "macOS (Focus Pen)"\ntype = "xnu"\npath = "%s"\ninitrd = "%s"\nargs = "%s"\n%s\n' \
+  "$BEGIN" "$ESC_KC" "$ESC_INITRD" "$ESC_ARGS" "$END" >> "$TOML.fp.new" || fail_and_reboot "Failed appending Focus Pen entry"
+[ -s "$TOML.fp.new" ] || fail_and_reboot "Generated unixnu.toml is empty"
+
+# Fail closed when expected SHA-256 is set and sha256sum is missing or mismatches.
+verify_sha256() {{
+  if [ -z "$2" ]; then return 0; fi
+  command -v sha256sum >/dev/null 2>&1 || fail_and_reboot "sha256sum unavailable in initrd; refusing unverified write of $1"
+  GOT="$(sha256sum "$1" | awk '{{print $1}}')"
+  [ "$GOT" = "$2" ] || fail_and_reboot "SHA-256 mismatch for $1 (got $GOT, want $2)"
+}}
+
+if [ ! -f "$UX/unixnu.toml.pre-focus-pen.bak" ]; then
+  cp "$TOML.fp.clean" "$UX/unixnu.toml.pre-focus-pen.bak.fp.tmp" || fail_and_reboot "Failed to stage unixnu.toml backup"
+  mv "$UX/unixnu.toml.pre-focus-pen.bak.fp.tmp" "$UX/unixnu.toml.pre-focus-pen.bak" || fail_and_reboot "Failed to commit unixnu.toml backup"
+fi
+mkdir -p "$PDIR" || fail_and_reboot "Failed to create $PDIR"
+
+if [ "$USE_CUSTOM_KC" = "1" ]; then
+  log "Installing Focus Pen KC to Payloads/focus-pen/kernel.macho (upstream untouched)..."
+  cp /focus-pen-payload/kernel.macho "$PDIR/kernel.macho.fp.tmp" || fail_and_reboot "Failed to copy Focus Pen KC"
+  verify_sha256 "$PDIR/kernel.macho.fp.tmp" "${{FOCUS_PEN_KC_SHA256:-}}"
+  mv "$PDIR/kernel.macho.fp.tmp" "$PDIR/kernel.macho" || fail_and_reboot "Failed to commit Focus Pen KC"
+  cp "$UP_BASE.adt" "$PDIR/kernel.macho.adt.fp.tmp" && mv "$PDIR/kernel.macho.adt.fp.tmp" "$PDIR/kernel.macho.adt" || fail_and_reboot "Failed to mirror .adt"
+  cp "$UP_BASE.trustcache" "$PDIR/kernel.macho.trustcache.fp.tmp" && mv "$PDIR/kernel.macho.trustcache.fp.tmp" "$PDIR/kernel.macho.trustcache" || fail_and_reboot "Failed to mirror .trustcache"
+  if [ -f "$UP_BASE.gpuaddon" ]; then
+    cp "$UP_BASE.gpuaddon" "$PDIR/kernel.macho.gpuaddon.fp.tmp" && mv "$PDIR/kernel.macho.gpuaddon.fp.tmp" "$PDIR/kernel.macho.gpuaddon" || fail_and_reboot "Failed to mirror .gpuaddon"
+  else
+    rm -f "$PDIR/kernel.macho.gpuaddon"
+  fi
+fi
+
+if [ -f /focus-pen-payload/piano-focus-pen-macos-arm64.tar.gz ]; then
+  log "Staging macOS Focus Pen userland bundle to Payloads/focus-pen/..."
+  cp /focus-pen-payload/piano-focus-pen-macos-arm64.tar.gz "$PDIR/piano-focus-pen-macos-arm64.tar.gz.fp.tmp" || fail_and_reboot "Failed to copy userland tar"
+  verify_sha256 "$PDIR/piano-focus-pen-macos-arm64.tar.gz.fp.tmp" "${{FOCUS_PEN_USERLAND_SHA256:-}}"
+  mv "$PDIR/piano-focus-pen-macos-arm64.tar.gz.fp.tmp" "$PDIR/piano-focus-pen-macos-arm64.tar.gz" || fail_and_reboot "Failed to commit userland tar"
+fi
+
+# Commit updated unixnu.toml first, THEN remove any stale custom KC if we switched back to upstream KC.
+mv "$TOML.fp.new" "$TOML" || fail_and_reboot "Failed to commit updated unixnu.toml"
+rm -f "$TOML.fp.clean"
+if [ "$USE_CUSTOM_KC" = "0" ]; then
+  rm -f "$PDIR/kernel.macho" "$PDIR/kernel.macho.adt" "$PDIR/kernel.macho.trustcache" "$PDIR/kernel.macho.gpuaddon"
+fi
 
 trap - EXIT
 log "Focus Pen overlay applied cleanly! Select 'macOS (Focus Pen)' in Silk2 UEFI."
@@ -675,6 +757,9 @@ def parse_bootimg_v2(data: bytes) -> dict:
     rec_dtbo_size, rec_dtbo_off, hdr_size = struct.unpack_from("<IQI", data, 1632)
     dtb_size, dtb_addr = struct.unpack_from("<IQ", data, 1648)
 
+    if hdr_size != 0 and hdr_size < BOOT_HEADER_V2_SIZE:
+        raise ValueError(f"Invalid Android boot image v2 header_size: {hdr_size}")
+
     off = psize
     needed = (
         psize
@@ -693,6 +778,8 @@ def parse_bootimg_v2(data: bytes) -> dict:
     off += align_up(rsize, psize)
     second = data[off : off + ssize]
     off += align_up(ssize, psize)
+    if rec_dtbo_size > 0 and rec_dtbo_off != 0 and rec_dtbo_off != off:
+        raise ValueError(f"Unsupported non-contiguous recovery_dtbo_offset {rec_dtbo_off} != {off}")
     rec_dtbo = data[off : off + rec_dtbo_size]
     off += align_up(rec_dtbo_size, psize)
     dtb = data[off : off + dtb_size]
@@ -736,8 +823,10 @@ def pack_bootimg_v2(meta: dict, new_ramdisk: bytes, new_cmdline: str) -> bytes:
     digest = sha.digest().ljust(32, b"\x00")
 
     cmd_bytes = new_cmdline.encode("ascii")
-    if len(cmd_bytes) >= 512:
-        raise ValueError("Boot image cmdline exceeds 511 bytes")
+    if len(cmd_bytes) > 511 + 1023:
+        raise ValueError(f"Boot image cmdline exceeds 1534 bytes (got {len(cmd_bytes)})")
+    cmd_head = cmd_bytes[:511]
+    cmd_tail = cmd_bytes[511:]
 
     hdr = bytearray(psize)
     hdr[0:8] = BOOT_MAGIC
@@ -757,8 +846,10 @@ def pack_bootimg_v2(meta: dict, new_ramdisk: bytes, new_cmdline: str) -> bytes:
         meta["osver"],
     )
     hdr[48:64] = meta["name"][:16].ljust(16, b"\x00")
-    hdr[64 : 64 + len(cmd_bytes)] = cmd_bytes
+    hdr[64 : 64 + len(cmd_head)] = cmd_head
     hdr[576:608] = digest
+    if cmd_tail:
+        hdr[608 : 608 + len(cmd_tail)] = cmd_tail
     rec_off = psize + align_up(len(kernel), psize) + align_up(len(new_ramdisk), psize) + align_up(len(second), psize)
     struct.pack_into("<IQI", hdr, 1632, len(rec_dtbo), rec_off if rec_dtbo else 0, BOOT_HEADER_V2_SIZE)
     struct.pack_into("<IQ", hdr, 1648, len(dtb), meta["dtb_addr"])
@@ -773,20 +864,27 @@ def pack_bootimg_v2(meta: dict, new_ramdisk: bytes, new_cmdline: str) -> bytes:
     return bytes(out)
 
 
-def _derive_patcher_linux_args(upstream_toml_bytes: bytes | None, bootimg_cmdline: str) -> str:
+def _derive_patcher_linux_args(upstream_toml_bytes: bytes | None, bootimg_cmdline: str, bootimg_extra: str = "") -> str:
     """Inherit upstream SoC kernel flags while swapping rdinit=/init.focuspen."""
     base = ""
     if upstream_toml_bytes:
         try:
             parsed = tomllib.loads(upstream_toml_bytes.decode("utf-8"))
+            fallback_linux = ""
             for e in parsed.get("entry", []):
                 if isinstance(e, dict) and e.get("type") == "linux" and isinstance(e.get("args"), str):
-                    base = e["args"]
-                    break
+                    if "installer/" in str(e.get("path", "")).lower():
+                        base = e["args"]
+                        break
+                    if not fallback_linux:
+                        fallback_linux = e["args"]
+            if not base:
+                base = fallback_linux
         except Exception:
             base = ""
     if not base:
-        base = bootimg_cmdline.strip() or DEFAULT_LINUX_ARGS
+        combined = " ".join(x for x in (bootimg_cmdline.strip(), bootimg_extra.strip()) if x)
+        base = combined or DEFAULT_LINUX_ARGS
 
     tokens = []
     has_rdinit = False
@@ -803,6 +901,17 @@ def _derive_patcher_linux_args(upstream_toml_bytes: bytes | None, bootimg_cmdlin
     return " ".join(tokens)
 
 
+def _verify_gzip_stream(blob: bytes, label: str) -> None:
+    if len(blob) < 2 or blob[:2] != b"\x1f\x8b":
+        raise ValueError(f"{label} is not gzip-compressed (magic={blob[:4].hex()})")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(blob), mode="rb") as gz:
+            while gz.read(1024 * 1024):
+                pass
+    except Exception as exc:
+        raise ValueError(f"{label} failed gzip integrity check: {exc}") from exc
+
+
 def build_patcher_image(
     installer_img: Path,
     output_img: Path,
@@ -815,14 +924,15 @@ def build_patcher_image(
         raise ValueError(f"Unsupported action: {action!r}")
     if mode not in CHARGER_ARGS:
         raise ValueError(f"Unsupported mode: {mode!r}")
+    if installer_img.resolve() == output_img.resolve():
+        raise ValueError(f"Refusing to overwrite read-only --installer-img in place: {installer_img}")
 
     meta = parse_bootimg_v2(installer_img.read_bytes())
     fat = Fat32Reader(meta["ramdisk"])
     vmlinuz = fat.read_file("EFI/UniXNU/Installer/vmlinuz")
     dtb = fat.read_file("EFI/UniXNU/Installer/board.dtb")
     initrd_base = fat.read_file("EFI/UniXNU/Installer/initrd.gz")
-    if len(initrd_base) < 2 or initrd_base[:2] != b"\x1f\x8b":
-        raise ValueError(f"Upstream initrd.gz is not gzip-compressed (magic={initrd_base[:4].hex()})")
+    _verify_gzip_stream(initrd_base, "Upstream initrd.gz")
 
     try:
         upstream_toml = fat.read_file("EFI/UniXNU/unixnu.toml")
@@ -859,7 +969,7 @@ def build_patcher_image(
     overlay_gz = build_newc_cpio_gz(cpio_entries)
     initrd_combined = initrd_base + overlay_gz
 
-    linux_args = _derive_patcher_linux_args(upstream_toml, meta["cmdline"])
+    linux_args = _derive_patcher_linux_args(upstream_toml, meta["cmdline"], meta["extra_cmdline"])
     safe_args = linux_args.replace("\\", "\\\\").replace('"', '\\"')
     unixnu_toml = (
         "version = 1\n\n"

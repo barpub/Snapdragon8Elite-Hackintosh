@@ -35,7 +35,17 @@ final class CapsuleGlassView: NSView {
 
     private static let microNoiseImage: CGImage? = {
         let size = 96
-        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let raw = ctx.data else { return nil }
+        let pixels = raw.bindMemory(to: UInt8.self, capacity: size * size * 4)
         var seed: UInt64 = 0x9E3779B97F4A7C15
         for i in 0..<(size * size) {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
@@ -46,16 +56,6 @@ final class CapsuleGlassView: NSView {
             pixels[base + 2] = v
             pixels[base + 3] = 255
         }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: size,
-            height: size,
-            bitsPerComponent: 8,
-            bytesPerRow: size * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
         return ctx.makeImage()
     }()
 
@@ -187,11 +187,11 @@ final class CapsuleGlassView: NSView {
             }
             if !filters.isEmpty {
                 bd.filters = filters
+                bd.isHidden = true
+                nativeRimView.layer?.insertSublayer(bd, at: 0)
+                crystalBackdropLayer = bd
             }
         }
-        bd.isHidden = true
-        nativeRimView.layer?.insertSublayer(bd, at: 0)
-        crystalBackdropLayer = bd
     }
 
     func applyCrystalTuning(blurRadius: Double, saturation: Double, darkWashAlpha: Double, lightWashAlpha: Double, rimIntensity: Double) {
@@ -360,6 +360,11 @@ final class CapsuleGlassView: NSView {
 
     func setGlassMode(_ mode: GlassMode) {
         guard mode != glassMode else { return }
+        if glassMode == .crystalGlass && mode != .crystalGlass {
+            crystalBackdropLayer?.removeAnimation(forKey: "crystalBlurKeepalive")
+            crystalBackdropLayer?.removeAnimation(forKey: "crystalBlur")
+            crystalBackdropLayer?.removeAnimation(forKey: "crystalSat")
+        }
         glassMode = mode
         if mode == .nativeGlass || mode == .crystalGlass {
             setupNativeGlassIfNeeded()

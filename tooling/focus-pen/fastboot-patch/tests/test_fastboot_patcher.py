@@ -243,6 +243,16 @@ class TestFastbootPatcherBootImg(unittest.TestCase):
         with self.assertRaises(ValueError):
             bpb.parse_bootimg_v2(b"ANDROID!" + b"\x00" * 2048)  # invalid hv/psize
 
+        # Refuses in-place overwrite of --installer-img
+        with tempfile.TemporaryDirectory() as td:
+            base = make_synthetic_installer_img(Path(td) / "piano-installer.img")
+            with self.assertRaises(ValueError):
+                bpb.build_patcher_image(installer_img=base, output_img=base, action="apply", mode="readonly")
+
+        # Case-insensitive duplicate path collision rejected in FAT32 writer
+        with self.assertRaises(ValueError):
+            bpb.build_fat32_image({"EFI/a.txt": b"1", "efi/A.TXT": b"2"}, strict_fat32=False)
+
 
 if __name__ == "__main__":
     unittest.main()

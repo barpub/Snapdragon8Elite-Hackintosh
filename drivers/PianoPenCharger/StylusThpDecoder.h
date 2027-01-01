@@ -286,13 +286,16 @@ class StylusThpDecoder {
         const int32_t ry = nodeQ8ToPanelPx(ringPosYQ8, kTouchCols, kPanelH);
         const int32_t dx = rx - px;
         const int32_t dy = ry - py;
-        // Convert pixel offset to degrees (~200 px offset at kStylusTiltFactor=1500 -> ~60 deg).
-        tiltXDeg = clampI32((dx * 450) / kStylusTiltFactor, -kTiltMaxDeg, kTiltMaxDeg);
-        tiltYDeg = clampI32((dy * 450) / kStylusTiltFactor, -kTiltMaxDeg, kTiltMaxDeg);
+        // Convert pixel offset to centi-degrees first to preserve sub-degree parallax precision.
+        const int32_t tiltXCdeg = clampI32((dx * 45000) / kStylusTiltFactor, -kTiltMaxDeg * 100, kTiltMaxDeg * 100);
+        const int32_t tiltYCdeg = clampI32((dy * 45000) / kStylusTiltFactor, -kTiltMaxDeg * 100, kTiltMaxDeg * 100);
+        tiltXDeg = (tiltXCdeg >= 0 ? (tiltXCdeg + 50) : (tiltXCdeg - 50)) / 100;
+        tiltYDeg = (tiltYCdeg >= 0 ? (tiltYCdeg + 50) : (tiltYCdeg - 50)) / 100;
 
         // Apply verified Xiaomi tilt parallax correction along the tilt vector.
-        const uint32_t tiltMagCentiDeg = isqrtU64(uint64_t(tiltXDeg * tiltXDeg + tiltYDeg * tiltYDeg)) * 100u;
-        const uint32_t dMag = isqrtU64(uint64_t(dx * dx + dy * dy));
+        const uint32_t tiltMagCentiDeg = isqrtU64(
+            uint64_t(int64_t(tiltXCdeg) * int64_t(tiltXCdeg) + int64_t(tiltYCdeg) * int64_t(tiltYCdeg)));
+        const uint32_t dMag = isqrtU64(uint64_t(int64_t(dx) * int64_t(dx) + int64_t(dy) * int64_t(dy)));
         if (dMag > 0 && tiltMagCentiDeg > 0) {
           const int32_t corrPx = interpolateParallaxPx(int32_t(tiltMagCentiDeg));
           px = clampI32(px - (dx * corrPx) / int32_t(dMag), 0, int32_t(kPanelW - 1));
@@ -302,14 +305,15 @@ class StylusThpDecoder {
     }
 
     // Contact vs hover classification:
-    // - rawPressure > 0 always indicates physical tip contact (0..4095 levels).
-    // - If rawPressure == 0 but tipPeak >= kStylusHoverThreshold (strong direct tip
-    //   capacitive coupling when pressure telemetry lags), treat as minimal contact (1).
+    // Only non-zero pressure indicates physical tip contact; hovering close to the
+    // glass with zero pressure must remain hover so it never draws phantom strokes.
     const uint16_t clampedPressure = raw.rawPressure <= kPressureMax ? raw.rawPressure : kPressureMax;
-    const bool tipDown = (clampedPressure > 0) || (tipPeak >= kStylusHoverThreshold);
-    const uint16_t finalPressure = tipDown ? (clampedPressure > 0 ? clampedPressure : 1u) : 0u;
+    const bool tipDown = clampedPressure > 0;
+    const uint16_t finalPressure = tipDown ? clampedPressure : 0u;
 
     // Jitter lock (verified piano_nova_boe_thp_config.ini lock radii: 3 -> 2 -> 1 px).
+    // Reset stability counter when moving past the lock radius so stationary locking
+    // cleanly re-engages whenever the user pauses again.
     if (fHasLast && fLast.inRange) {
       const int32_t lock = (fStableFrames < 3) ? kFirstJitterLockPx
                          : (fStableFrames < 10 ? kStableJitterLockPx : kMoveJitterLockPx);
@@ -318,8 +322,10 @@ class StylusThpDecoder {
       if (mx <= lock && my <= lock) {
         px = int32_t(fLast.x);
         py = int32_t(fLast.y);
+        if (fStableFrames < 1000u) ++fStableFrames;
+      } else {
+        fStableFrames = 1;
       }
-      if (fStableFrames < 1000u) ++fStableFrames;
     } else {
       fStableFrames = 1;
     }

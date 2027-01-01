@@ -245,6 +245,15 @@ static void testSc96231WireProtocol()
   formatPenMac(mac, macStr);
   CHECK(strcmp(macStr, "AA:BB:CC:11:22:33") == 0);
 
+  // Bounds/parameter validation regression tests (GPT-6.3 Astra findings)
+  uint8_t dummyBuf[20] = {};
+  CHECK(i2c.write(0xB8u, dummyBuf, 1) == I2c::badParam);  // > 0x7F rejected
+  CHECK(i2c.write(kSc96231Addr, nullptr, 1) == I2c::badParam);
+  CHECK(i2c.writeRead(kSc96231Addr, nullptr, 0, nullptr, 1) == I2c::badParam);
+  CHECK(sc96231::readBlock(i2c, 0x0100u, dummyBuf, 253u) == I2c::badParam);  // uint8 wraparound blocked
+  CHECK(sc96231::writeBlock(i2c, 0x0100u, dummyBuf, 253u) == I2c::badParam);
+  CHECK(sc96231::readBlock(i2c, 0x0100u, dummyBuf, 17u) == I2c::badParam);
+
   // Vout / Iout / Tdie / SS
   chip.putLe16(kRegTxVout, 6480);
   chip.putLe16(kRegTxIout, 245);
@@ -374,9 +383,10 @@ static void testLevel2StockSequenceIrqAndFullCutoff()
   CHECK(hw.i2cOpsWhenDetached == 0);
   CHECK(s.nextWaitMs(0) == 5000u);
 
-  // Detached ticks must do ZERO I2C transactions
+  // Detached ticks must do ZERO I2C transactions and stay at 5000 ms idle cadence
   HallSnapshot empty{};
   CHECK(!s.step(100, empty));
+  CHECK(s.nextWaitMs(100) == 5000u);
   CHECK(hw.chip.readCount == 0 && hw.chip.writeCount == 0);
 
   // Dock pen (hall3 + hall4) -> debounce 120 ms -> TxBootWait
@@ -462,10 +472,13 @@ static void testTxSsMislocationAndFodFault()
   hw.chip.putLe32(kRegTxInt, kIrqFod);
   docked.rxInt = true;
   CHECK(s.step(960, docked));
-  CHECK(s.status().phase == Phase::Fault && s.status().txFaultCount == 1);
+  // FOD completes TxCooldown (boost LOW -> hold -> txon LOW -> lp ON) before entering Fault!
+  CHECK(s.status().phase == Phase::TxCooldown && s.status().txFaultCount == 1);
   CHECK(!s.status().charging && !hw.boost);
+  CHECK(s.step(980, docked));
+  CHECK(s.status().phase == Phase::Fault && !hw.boost && !hw.tx && hw.lp);
 
-  // Suspend safety during active TX
+  // Suspend safety during active TX & detach during sleep must NOT fire TX on wake!
   s.step(1000, empty);
   s.step(1200, empty);
   docked.rxInt = false;
@@ -473,10 +486,30 @@ static void testTxSsMislocationAndFodFault()
   s.step(1425, docked);
   s.step(1530, docked);
   CHECK(s.status().phase == Phase::TxActive && hw.boost && hw.tx);
+  const uint32_t txBeforeSleep = s.status().txEnableCount;
   s.suspend(1550);
   CHECK(s.status().phase == Phase::Suspended && !hw.boost && !hw.tx && hw.lp && !s.status().charging);
   s.resume(1800);
-  CHECK(s.status().phase == Phase::Running);
+  CHECK(s.status().phase == Phase::Running && !s.status().attached);
+  // Pen was removed during sleep -> empty Hall after resume must NEVER re-enable TX!
+  s.step(1850, empty);
+  s.step(2000, empty);
+  CHECK(s.status().phase == Phase::Running && !hw.boost && !hw.tx && s.status().txEnableCount == txBeforeSleep);
+
+  // SS=0 timeout locks SignalStrength mislocation (no infinite TX re-enable loop!)
+  s.step(2100, docked);
+  s.step(2230, docked);
+  s.step(2340, docked);
+  CHECK(s.status().phase == Phase::TxActive);
+  hw.chip.sram[kRegTxSs] = 0;
+  CHECK(s.step(5500, docked));
+  CHECK(s.status().mislocated && s.status().placeError == PlaceError::SignalStrength);
+  CHECK(s.status().phase == Phase::TxCooldown);
+  s.step(5520, docked);
+  CHECK(s.status().phase == Phase::Running && !hw.boost && !hw.tx);
+  // Staying docked must NOT re-arm TX until lifted and re-docked
+  s.step(6000, docked);
+  CHECK(s.status().phase == Phase::Running && !hw.boost && !hw.tx);
 }
 
 int main()

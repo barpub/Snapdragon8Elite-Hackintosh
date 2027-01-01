@@ -33,6 +33,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -186,12 +187,24 @@ bool readHallActive(unsigned idx)
   return gArgs.hallActiveHigh ? high : !high;
 }
 
-void writeGpioOutput(unsigned idx, bool high)
+void unmapAllPins()
+{
+  for (unsigned i = 0; i < kPinCount; ++i) {
+    if (gPins[i].page.map) {
+      gPins[i].page.map->release();
+      gPins[i].page.map = nullptr;
+      gPins[i].page.va = 0;
+    }
+  }
+}
+
+bool writeGpioOutput(unsigned idx, bool high)
 {
   const Pin &p = gPins[idx];
-  if (!p.page.va || isForeign(p)) return;
+  if (!p.page.va || isForeign(p)) return false;
   wr32(p.page.va + kIo, high ? 2u : 0u);
   wr32(p.page.va + kCtl, (p.ctl & ~(kFunction | 3u)) | kOe);
+  return true;
 }
 
 void lineSda(void *, bool release) { wr32(gPins[kPinSda].page.va + kCtl, openDrainCtl(gPins[kPinSda], !release)); }
@@ -293,23 +306,31 @@ void hwSetTxOn(void *, bool on)
   if (!gArgs.txOptIn) return;
   // Verified in sc96231_set_external_boost_enable: reverse-txon-gpio (gpio14)
   // is driven HIGH (1) to enable TX and LOW (0) when idle/disabled.
-  writeGpioOutput(kPinRevTxOn, on);
-  note("write reverse-txon (gpio%u) = %u", kGpioReverseTxOn, on ? 1u : 0u);
+  if (writeGpioOutput(kPinRevTxOn, on)) {
+    note("write reverse-txon (gpio%u) = %u", kGpioReverseTxOn, on ? 1u : 0u);
+  } else {
+    note("WARN: reverse-txon (gpio%u) unavailable/foreign", kGpioReverseTxOn);
+  }
 }
 
 void hwSetBoost(void *, bool on)
 {
   if (!gArgs.txOptIn) return;
-  writeGpioOutput(kPinRevBoost, on);
-  note("write reverse-boost (gpio%u) = %u", kGpioReverseBoost, on ? 1u : 0u);
+  if (writeGpioOutput(kPinRevBoost, on)) {
+    note("write reverse-boost (gpio%u) = %u", kGpioReverseBoost, on ? 1u : 0u);
+  } else {
+    note("WARN: reverse-boost (gpio%u) unavailable/foreign", kGpioReverseBoost);
+  }
 }
 
 void hwSetLp(void *, bool lowPower)
 {
   if (!gArgs.txOptIn) return;
   // lp-nen-gpio (gpio99) is default HIGH when idle.
-  writeGpioOutput(kPinLpNen, lowPower);
+  (void)writeGpioOutput(kPinLpNen, lowPower);
 }
+
+void hwDelayMs(void *, unsigned ms) { IOSleep(ms); }
 
 HallSnapshot sampleHalls()
 {
@@ -341,12 +362,15 @@ class PianoPenCharger : public IOService {
   void workerLoop();
   void setupIrqs();
   void disarmIrqs();
+  void kickIrqWaiters();
   bool waitNext(uint32_t waitMs, bool watchRxInt);
-  void publishState();
+  void publishStateLocked();
 
+  IOLock *fLock = nullptr;
   thread_t fThread = nullptr;
-  volatile bool fStop = false;
-  volatile bool fSuspended = false;
+  bool fStop = false;
+  bool fSuspended = false;
+  bool fExited = false;
   PenChargerSession fSession;
   pianoirq::tlmm::Pin fIrqHall3{};
   pianoirq::tlmm::Pin fIrqHall4{};
@@ -380,12 +404,25 @@ bool PianoPenCharger::start(IOService *provider)
     gPins[i].io = rd32(gPins[i].page.va + kIo);
   }
   if (!pinsOk) {
+    unmapAllPins();
     piano_pen_charger_stage = -1;
     return false;
   }
 
   gI2cUsable = !isForeign(gPins[kPinSda]) && !isForeign(gPins[kPinScl]);
   gI2c.configure({nullptr, lineSda, lineScl, readSda, readScl, delayUs}, gArgs.halfUs, 1000u);
+
+  if (gArgs.txOptIn && (isForeign(gPins[kPinRevTxOn]) || isForeign(gPins[kPinRevBoost]))) {
+    note("refusing TX control: reverse-txon/reverse-boost GPIO is foreign-owned");
+    gArgs.txOptIn = false;
+  }
+
+  fLock = IOLockAlloc();
+  if (!fLock) {
+    unmapAllPins();
+    piano_pen_charger_stage = -1;
+    return false;
+  }
 
   setupIrqs();
   fWakeStats = pianoirq::wakeStats(pianoirq::wakeLogMs());
@@ -402,24 +439,35 @@ bool PianoPenCharger::start(IOService *provider)
   ops.setReverseTxOn = hwSetTxOn;
   ops.setReverseBoost = hwSetBoost;
   ops.setLpMode = hwSetLp;
+  ops.delayMs = hwDelayMs;
   fSession.init(ops, cfg);
 
   note("started (level=%u, tx=%u, irq=%u, idle=%ums, i2cAck=%u, hallMask=0x%x)",
        gArgs.level, gArgs.txOptIn ? 1u : 0u, fIrqActive ? 1u : 0u, gArgs.idleMs,
        fSession.status().i2cAck ? 1u : 0u, sampleHalls().mask());
 
-  publishState();
+  IOLockLock(fLock);
+  publishStateLocked();
+  fStop = false;
+  fSuspended = false;
+  fExited = false;
+  IOLockUnlock(fLock);
+
   PMinit();
   provider->joinPMtree(this);
   registerPowerDriver(this, gPowerStates, 2);
-  registerService();
 
   if (kernel_thread_start(workerEntry, this, &fThread) != KERN_SUCCESS) {
     note("failed to start worker thread");
     disarmIrqs();
+    PMstop();
+    IOLockFree(fLock);
+    fLock = nullptr;
+    unmapAllPins();
     piano_pen_charger_stage = -2;
     return false;
   }
+  registerService();
   piano_pen_charger_stage = 2;
   return true;
 }
@@ -454,44 +502,84 @@ void PianoPenCharger::disarmIrqs()
   if (fIrqRxInt.ok) fIrqRxInt.mask();
 }
 
+void PianoPenCharger::kickIrqWaiters()
+{
+  if (fIrqHall3.ok && fIrqHall3.s) pianoirq::kick(&fIrqHall3.s->gen[fIrqHall3.slot]);
+  if (fIrqHall4.ok && fIrqHall4.s) pianoirq::kick(&fIrqHall4.s->gen[fIrqHall4.slot]);
+  if (fIrqRxInt.ok && fIrqRxInt.s) pianoirq::kick(&fIrqRxInt.s->gen[fIrqRxInt.slot]);
+}
+
 void PianoPenCharger::stop(IOService *provider)
 {
-  fStop = true;
-  disarmIrqs();
+  if (fLock) {
+    IOLockLock(fLock);
+    fStop = true;
+    disarmIrqs();
+    kickIrqWaiters();
+    IOLockUnlock(fLock);
+
+    // Wait for workerLoop() to finish touching MMIO & fSession before releasing resources.
+    for (unsigned waited = 0; waited < 6000u; waited += 10u) {
+      IOLockLock(fLock);
+      const bool done = fExited || !fThread;
+      IOLockUnlock(fLock);
+      if (done) break;
+      kickIrqWaiters();
+      IOSleep(10);
+    }
+
+    IOLockLock(fLock);
+    fSession.suspend(nowMs());
+    IOLockUnlock(fLock);
+  } else {
+    disarmIrqs();
+    fSession.suspend(nowMs());
+  }
+
   if (fThread) {
     thread_deallocate(fThread);
     fThread = nullptr;
   }
-  fSession.suspend(nowMs());
   PMstop();
-  for (unsigned i = 0; i < kPinCount; ++i) {
-    if (gPins[i].page.map) {
-      gPins[i].page.map->release();
-      gPins[i].page.map = nullptr;
-      gPins[i].page.va = 0;
-    }
+  unmapAllPins();
+  if (fLock) {
+    IOLockFree(fLock);
+    fLock = nullptr;
   }
   IOService::stop(provider);
 }
 
 IOReturn PianoPenCharger::setPowerState(unsigned long state, IOService *)
 {
+  if (!fLock) return kIOPMAckImplied;
+  IOLockLock(fLock);
   if (state == 0) {
     fSuspended = true;
     disarmIrqs();
+    kickIrqWaiters();
     fSession.suspend(nowMs());
-    publishState();
+    publishStateLocked();
   } else {
-    fSuspended = false;
     fSession.resume(nowMs());
-    publishState();
+    fSuspended = false;
+    kickIrqWaiters();
+    publishStateLocked();
   }
+  IOLockUnlock(fLock);
   return kIOPMAckImplied;
 }
 
 void PianoPenCharger::workerEntry(void *arg, wait_result_t)
 {
-  static_cast<PianoPenCharger *>(arg)->workerLoop();
+  PianoPenCharger *self = static_cast<PianoPenCharger *>(arg);
+  self->workerLoop();
+  if (self->fLock) {
+    IOLockLock(self->fLock);
+    self->fExited = true;
+    IOLockUnlock(self->fLock);
+  } else {
+    self->fExited = true;
+  }
   thread_terminate(current_thread());
 }
 
@@ -540,13 +628,23 @@ bool PianoPenCharger::waitNext(uint32_t waitMs, bool watchRxInt)
 
 void PianoPenCharger::workerLoop()
 {
-  while (!fStop) {
+  for (;;) {
+    IOLockLock(fLock);
+    if (fStop) {
+      IOLockUnlock(fLock);
+      return;
+    }
+    if (fSuspended) {
+      disarmIrqs();
+      IOLockUnlock(fLock);
+      IOSleep(100);
+      continue;
+    }
+
     const uint64_t t = nowMs();
-    if (!fSuspended) {
-      const HallSnapshot halls = sampleHalls();
-      if (fSession.step(t, halls)) {
-        publishState();
-      }
+    const HallSnapshot halls = sampleHalls();
+    if (fSession.step(t, halls)) {
+      publishStateLocked();
     }
 
     pianoirq::WakeStats::Window win{};
@@ -557,15 +655,21 @@ void PianoPenCharger::workerLoop()
 
     const uint32_t waitMs = fSession.nextWaitMs(t);
     const bool watchRx = (fSession.status().phase == Phase::TxActive);
+    const bool stopNow = fStop || fSuspended;
+    IOLockUnlock(fLock);
+
+    if (stopNow) continue;
     const bool byIrq = waitNext(waitMs, watchRx);
+    IOLockLock(fLock);
     fWakeStats.count(byIrq ? pianoirq::Woke::irq : pianoirq::Woke::timeout);
+    IOLockUnlock(fLock);
   }
 }
 
-void PianoPenCharger::publishState()
+void PianoPenCharger::publishStateLocked()
 {
   const PenChargerStatus &s = fSession.status();
-  OSDictionary *dict = OSDictionary::withCapacity(20);
+  OSDictionary *dict = OSDictionary::withCapacity(22);
   if (!dict) return;
 
   auto setBool = [&](const char *k, bool v) {
@@ -590,6 +694,7 @@ void PianoPenCharger::publishState()
   setNum("MislocatedCount", s.mislocatedCount);
   setBool("Charging", s.charging);
   setBool("Full", s.full);
+  setBool("PenSocValid", s.penSocValid);
   setNum("PenSOC", s.penSocValid ? s.penSoc : 0u);
 
   // Magnetic BLE auto-pair & verified SC96231 telemetry:
