@@ -11,6 +11,9 @@ on:
   push:
     branches:
       - "feat/xiaomi-focus-pen"
+  pull_request:
+    branches:
+      - "main"
   workflow_dispatch:
     inputs:
       run_k273_kext_compile:
@@ -31,15 +34,50 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Compile and run PianoPenCharger C++20 host tests
+      - name: Guard zero upstream file modifications (strictly additive branch)
+        run: |
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            git fetch --no-tags origin main:refs/remotes/origin/main
+          fi
+          NON_ADD=$(git diff --diff-filter=MDRT --name-only origin/main...HEAD)
+          if [ -n "$NON_ADD" ]; then
+            echo "ERROR: Focus Pen branch modified, deleted, renamed, or type-changed upstream files:" >&2
+            echo "$NON_ADD" >&2
+            exit 1
+          fi
+          echo "OK: 0 upstream files modified/deleted/renamed vs origin/main"
+
+      - name: Compile and run PianoPenCharger & StylusThpDecoder C++20 host tests
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror \
             -I drivers/PianoPenCharger \
             drivers/PianoPenCharger/tests/pen_charger_host.cpp \
             -o /tmp/pen_charger_host
           /tmp/pen_charger_host
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            -I drivers/PianoPenCharger \
+            drivers/PianoPenCharger/tests/stylus_thp_host.cpp \
+            -o /tmp/stylus_thp_host
+          /tmp/stylus_thp_host
+          # Verify StylusThpDecoder.h compiles cleanly in freestanding no-FP kernel mode (no STL/FP/exceptions)
+          printf '#include "StylusThpDecoder.h"\nint kcheck() { pianopencharger::stylus::StylusThpDecoder d; return d.last().x; }\n' > /tmp/stylus_freestanding.cpp
+          c++ -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -mgeneral-regs-only -Wall -Wextra -Werror \
+            -I drivers/PianoPenCharger -c /tmp/stylus_freestanding.cpp -o /tmp/stylus_freestanding.o
+
+      - name: Run Focus Pen Fastboot incremental patcher & init script tests
+        run: |
+          python3 -m unittest discover -s tooling/focus-pen/fastboot-patch/tests -v
+          bash -n tooling/focus-pen/build-focus-pen-kc.sh
+          python3 -c '
+          import sys
+          sys.path.insert(0, "tooling/focus-pen/fastboot-patch")
+          import build_patcher_bootimg as b
+          open("/tmp/init.focuspen", "wb").write(b.generate_init_focuspen_script())
+          '
+          sh -n /tmp/init.focuspen
 
       - name: Compile and run PianoTouch StylusHidModel C++20 host tests
         run: |
@@ -89,9 +127,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/previews"
           BIN="./build/PianoPencilBanner.app/Contents/MacOS/PianoPencilBanner"
-          "$BIN" --mode 3d --demo-charging --render-preview "$RUNNER_TEMP/previews/focus_pen_3d_charging.png" || true
-          "$BIN" --mode 2d --demo-charging --render-preview "$RUNNER_TEMP/previews/focus_pen_2d_charging.png" || true
-          "$BIN" --mode 2d --demo-mislocated --render-preview "$RUNNER_TEMP/previews/focus_pen_2d_mislocated.png" || true
+          "$BIN" --mode 3d --demo-charging --render-preview "$RUNNER_TEMP/previews/focus_pen_3d_charging.png"
+          "$BIN" --mode 2d --demo-charging --render-preview "$RUNNER_TEMP/previews/focus_pen_2d_charging.png"
+          "$BIN" --mode 2d --demo-mislocated --render-preview "$RUNNER_TEMP/previews/focus_pen_2d_mislocated.png"
+          for f in focus_pen_3d_charging.png focus_pen_2d_charging.png focus_pen_2d_mislocated.png; do
+            [ -s "$RUNNER_TEMP/previews/$f" ] || { echo "Missing or empty preview: $f" >&2; exit 1; }
+          done
           ls -la "$RUNNER_TEMP/previews"
 
       - name: Package ready-to-install macOS arm64 bundle
@@ -204,9 +245,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/kext-out"
           cp out/native-kexts/PianoPenCharger/*.o out/native-kexts/PianoPenCharger/objects.json "$RUNNER_TEMP/kext-out/"
           # ARMPlatformStandIn provides AppleARMPlatform stand-in required by kc-build273-piano.py
-          PATH="/usr/bin:/bin:$PATH" bash tooling/k27/build-native-standin.sh
+          PATH="/usr/bin:/bin:$PATH" CXX=/usr/bin/c++ bash tooling/k27/build-native-standin.sh
           bash tooling/ci/with-kernelcache.sh bash -c '
             set -euo pipefail
+            cleanup_kc() {
+              rm -f "$RUNNER_TEMP/test-kc273-pen.bin" "$RUNNER_TEMP/test-kc273-pen.log" \
+                    "$RUNNER_TEMP/test-kc273-pen.sha256" "$RUNNER_TEMP/test-kc273-pen.bin.input.bin" \
+                    "$RUNNER_TEMP/test-kc273-pen.nm" "$RUNNER_TEMP/test-kc273-pen.natives.json"
+            }
+            trap cleanup_kc EXIT
             T="$RUNNER_TEMP/k273-tree"
             K=$(K273_TREE="$T" PIANO_K27_TREE="$K27_DIR" K273_INPUTS="$K273_INPUTS" \
                 bash tooling/k273/prepare-k27-tree.sh "${K27_TREE_TOP:-0066}" | tail -1)
@@ -220,7 +267,6 @@ jobs:
               bash tooling/kc/build-kc-k27.sh "$K" "$RUNNER_TEMP/test-kc273-pen.bin" \
               "$PWD/out/k27/kext/ARMPlatformStandIn.json" \
               "$PWD/out/k27/kext/PianoPenCharger.json" | tee "$RUNNER_TEMP/kext-out/kc-link-verify.log"
-            rm -f "$RUNNER_TEMP/test-kc273-pen.bin" "$RUNNER_TEMP/test-kc273-pen.log" "$RUNNER_TEMP/test-kc273-pen.sha256" "$RUNNER_TEMP/test-kc273-pen.bin.input.bin" "$RUNNER_TEMP/test-kc273-pen.nm" "$RUNNER_TEMP/test-kc273-pen.natives.json"
           '
           ( cd "$RUNNER_TEMP/kext-out" && sha256sum * > SHA256SUMS && cat SHA256SUMS )
 
