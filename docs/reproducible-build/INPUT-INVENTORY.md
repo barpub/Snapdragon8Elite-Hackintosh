@@ -1143,3 +1143,9 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `README.en.md`: `3af6b3f7be9e1e6062558691c4fd891ee4059e7cff9bacea75183486b0e27788` -> `5989d0afe5ef6d00f9c9608cbb0658ac8dd8bf5be36fff8f09241e5a4ae26e76` (11155 bytes, Class A, `committed`)
 - `README.zh-TW.md`: `72bc28604c7ebdb3254a88705003968b31a38636094c706f974cf38955988693` -> `7c6b6f5239332830cd59736f023d798a9535302f631ac1d1229825297e1500fd` (10832 bytes, Class A, `committed`)
 - `docs/kb/current-state.md`: `a4ffade2d5040ffd8abcf75907c2a702b335716fad43b0cc83b6ebbbb943f5bd` -> `6bec5c89eb9ff4f70cb0256aed805261a1f243267ee4856bc2c70f90d652e0f5` (7613 bytes, Class A, `committed`)
+
+### Docs: mandatory HyperOS OS4.0.5.0.XPYCNXM notice in trilingual READMEs (2027-01-01)
+
+- `README.md`: `31f84e03b8b0380d16821239574098cc455a0942d0fc004fd60dfc55c791b024` -> `8b6e2a4fd5c3f8c0e965e504389c4c70f336ddb45ad2f9fe7adc2ef1eea96072` (11095 bytes, Class A, `committed`)
+- `README.en.md`: `5989d0afe5ef6d00f9c9608cbb0658ac8dd8bf5be36fff8f09241e5a4ae26e76` -> `7e3a1af243d4bae092d003b38ceead7a7aea8e9742358e94c30218e75cb2f265` (11412 bytes, Class A, `committed`)
+- `README.zh-TW.md`: `7c6b6f5239332830cd59736f023d798a9535302f631ac1d1229825297e1500fd` -> `149b77b6956ab07fc3483dc5733e53ec95da915b5a4a3f06a3709527b2809173` (11088 bytes, Class A, `committed`)

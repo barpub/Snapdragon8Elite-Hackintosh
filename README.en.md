@@ -30,6 +30,9 @@
   <a href="docs/">Developer Docs</a>
 </p>
 
+> [!CAUTION]
+> **Mandatory HyperOS Version Requirement: ONLY HyperOS `OS4.0.5.0.XPYCNXM` (4.0.5) is supported. All other versions are NOT supported.** Do not install or flash on any other HyperOS build, or the tablet may fail to boot or behave abnormally.
+
 > [!IMPORTANT]
 > The public mainline code branch is currently frozen for PRs; mainline native zero-translation Metal (Native Metal V2) is temporarily on hold and remains under active development.
 
