@@ -28,8 +28,10 @@ final class Stylus3DView: NSView, StylusHeroProtocol {
     private var tailCapMaterial: SCNMaterial!
     private var tailInsertMaterial: SCNMaterial!
     private var nibMaterial: SCNMaterial!
+    private var xiaomiButtonMaterial: SCNMaterial!
 
     private var builtInPencilNode: SCNNode!
+    private var xiaomiButtonsNode: SCNNode!
     private var customModelNode: SCNNode?
     private var currentModelPreset: StylusModelPreset = .xiaomiFocusPenWhite
     private var currentColorPreset: StylusColorPreset = .pearlWhite
@@ -222,6 +224,13 @@ final class Stylus3DView: NSView, StylusHeroProtocol {
         nibMaterial.diffuse.contents = NSColor(red: 0.09, green: 0.095, blue: 0.105, alpha: 1.0)
         nibMaterial.metalness.contents = 0.06
         nibMaterial.roughness.contents = 0.46
+
+        // Sculpted low-profile side buttons on Xiaomi Focus Pen (Focus / Primary / Secondary)
+        xiaomiButtonMaterial = SCNMaterial()
+        xiaomiButtonMaterial.lightingModel = .physicallyBased
+        xiaomiButtonMaterial.diffuse.contents = NSColor(red: 0.93, green: 0.934, blue: 0.94, alpha: 1.0)
+        xiaomiButtonMaterial.metalness.contents = 0.05
+        xiaomiButtonMaterial.roughness.contents = 0.34
     }
 
     private func buildPencilNode() -> SCNNode {
@@ -276,6 +285,24 @@ final class Stylus3DView: NSView, StylusHeroProtocol {
         let stripNode = SCNNode(geometry: makeFlatMagneticStrip(xStart: -3.038, xEnd: 2.492, flatDist: flatDist + 0.0018, radius: R, halfWidthMax: flatW))
         stripNode.geometry?.materials = [flatFaceMaterial]
         root.addChildNode(stripNode)
+
+        // 3b. Three signature low-profile sculpted buttons on Xiaomi Focus Pen flat magnetic face
+        // (Focus/Spotlight button + Primary Write button + Secondary Screenshot button)
+        let buttonsRoot = SCNNode()
+        let buttonSpecs: [(x: Float, w: Float)] = [
+            (0.86, 0.23),
+            (1.36, 0.19),
+            (1.76, 0.19)
+        ]
+        for spec in buttonSpecs {
+            let box = SCNBox(width: CGFloat(spec.w), height: 0.044, length: 0.014, chamferRadius: 0.012)
+            box.materials = [xiaomiButtonMaterial]
+            let btnNode = SCNNode(geometry: box)
+            btnNode.position = SCNVector3(spec.x, 0.0, flatDist + 0.0032)
+            buttonsRoot.addChildNode(btnNode)
+        }
+        xiaomiButtonsNode = buttonsRoot
+        root.addChildNode(buttonsRoot)
 
         // 4. Tiny metallic seam ring between cone and replaceable nib (frac 0.971..0.973 -> x: 2.920 to 2.934)
         let seamRings: [(x: Float, r: Float, flatMix: Float)] = [
@@ -692,39 +719,9 @@ final class Stylus3DView: NSView, StylusHeroProtocol {
             }
         }
 
-        switch model {
-        case .xiaomiFocusPenWhite:
-            // Xiaomi Focus Pen (White & Champagne Gold): satin ceramic pearl-white body,
-            // signature champagne-gold anodized tail & nib accent rings, subtle `xiaomi` wordmark
-            barrelMaterial.diffuse.contents = NSColor(red: 0.945, green: 0.948, blue: 0.952, alpha: 1.0)
-            barrelMaterial.normal.intensity = 0.025
-            barrelMaterial.roughness.contents = 0.28
-            barrelMaterial.metalness.contents = 0.02
-            barrelMaterial.clearCoat.contents = 0.14
-            barrelMaterial.clearCoatRoughness.contents = 0.44
-            chromeMaterial.diffuse.contents = NSColor(red: 0.84, green: 0.74, blue: 0.54, alpha: 1.0)
-            chromeMaterial.metalness.contents = 0.94
-            chromeMaterial.roughness.contents = 0.20
-            tailCapMaterial.diffuse.contents = NSColor(red: 0.85, green: 0.75, blue: 0.55, alpha: 1.0)
-            tailCapMaterial.metalness.contents = 0.94
-            tailCapMaterial.roughness.contents = 0.20
-            tailInsertMaterial.diffuse.contents = NSColor(red: 0.91, green: 0.912, blue: 0.92, alpha: 1.0)
-            tailInsertMaterial.metalness.contents = 0.03
-            tailInsertMaterial.roughness.contents = 0.36
-            nibMaterial.diffuse.contents = NSColor(red: 0.89, green: 0.895, blue: 0.905, alpha: 1.0)
-            nibMaterial.metalness.contents = 0.02
-            nibMaterial.roughness.contents = 0.38
-            setStrip(
-                top: NSColor(red: 0.97, green: 0.972, blue: 0.978, alpha: 1.0),
-                mid: NSColor(red: 0.925, green: 0.928, blue: 0.935, alpha: 1.0),
-                bot: NSColor(red: 0.875, green: 0.88, blue: 0.888, alpha: 1.0),
-                rough: 0.26, metal: 0.02,
-                wordColor: NSColor(red: 0.56, green: 0.48, blue: 0.34, alpha: 0.74)
-            )
+        xiaomiButtonsNode?.isHidden = !(model == .xiaomiFocusPenWhite || model == .xiaomiFocusPenBlack)
 
-        case .xiaomiFocusPenBlack:
-            // Xiaomi Focus Pen (Obsidian Black & Champagne Gold): matte obsidian body,
-            // champagne-gold accent rings, matte black nib, subtle warm-gold `xiaomi` wordmark
+        func applyXiaomiFocusBlackStyle() {
             barrelMaterial.diffuse.contents = NSColor(red: 0.105, green: 0.108, blue: 0.118, alpha: 1.0)
             barrelMaterial.normal.intensity = 0.04
             barrelMaterial.roughness.contents = 0.48
@@ -743,6 +740,9 @@ final class Stylus3DView: NSView, StylusHeroProtocol {
             nibMaterial.diffuse.contents = NSColor(red: 0.075, green: 0.078, blue: 0.085, alpha: 1.0)
             nibMaterial.metalness.contents = 0.05
             nibMaterial.roughness.contents = 0.45
+            xiaomiButtonMaterial.diffuse.contents = NSColor(red: 0.165, green: 0.17, blue: 0.185, alpha: 1.0)
+            xiaomiButtonMaterial.metalness.contents = 0.12
+            xiaomiButtonMaterial.roughness.contents = 0.40
             setStrip(
                 top: NSColor(red: 0.165, green: 0.17, blue: 0.182, alpha: 1.0),
                 mid: NSColor(red: 0.12, green: 0.124, blue: 0.135, alpha: 1.0),
@@ -750,6 +750,78 @@ final class Stylus3DView: NSView, StylusHeroProtocol {
                 rough: 0.40, metal: 0.10,
                 wordColor: NSColor(red: 0.82, green: 0.72, blue: 0.52, alpha: 0.78)
             )
+        }
+
+        switch model {
+        case .xiaomiFocusPenWhite:
+            switch colorPreset {
+            case .graphite:
+                applyXiaomiFocusBlackStyle()
+            case .spaceSilver:
+                // Titanium Silver & Champagne Gold accent Focus Pen
+                barrelMaterial.diffuse.contents = NSColor(red: 0.75, green: 0.77, blue: 0.81, alpha: 1.0)
+                barrelMaterial.normal.intensity = 0.05
+                barrelMaterial.roughness.contents = 0.30
+                barrelMaterial.metalness.contents = 0.68
+                barrelMaterial.clearCoat.contents = 0.10
+                barrelMaterial.clearCoatRoughness.contents = 0.46
+                chromeMaterial.diffuse.contents = NSColor(red: 0.84, green: 0.74, blue: 0.54, alpha: 1.0)
+                chromeMaterial.metalness.contents = 0.95
+                chromeMaterial.roughness.contents = 0.18
+                tailCapMaterial.diffuse.contents = chromeMaterial.diffuse.contents
+                tailCapMaterial.metalness.contents = 0.95
+                tailCapMaterial.roughness.contents = 0.18
+                tailInsertMaterial.diffuse.contents = NSColor(red: 0.62, green: 0.64, blue: 0.68, alpha: 1.0)
+                tailInsertMaterial.metalness.contents = 0.25
+                tailInsertMaterial.roughness.contents = 0.38
+                nibMaterial.diffuse.contents = NSColor(red: 0.22, green: 0.23, blue: 0.25, alpha: 1.0)
+                nibMaterial.metalness.contents = 0.08
+                nibMaterial.roughness.contents = 0.42
+                xiaomiButtonMaterial.diffuse.contents = NSColor(red: 0.70, green: 0.72, blue: 0.76, alpha: 1.0)
+                xiaomiButtonMaterial.metalness.contents = 0.55
+                xiaomiButtonMaterial.roughness.contents = 0.30
+                setStrip(
+                    top: NSColor(red: 0.80, green: 0.82, blue: 0.86, alpha: 1.0),
+                    mid: NSColor(red: 0.71, green: 0.73, blue: 0.77, alpha: 1.0),
+                    bot: NSColor(red: 0.63, green: 0.65, blue: 0.69, alpha: 1.0),
+                    rough: 0.28, metal: 0.58,
+                    wordColor: NSColor(white: 0.22, alpha: 0.68)
+                )
+            case .pearlWhite:
+                // Xiaomi Focus Pen (White & Champagne Gold): satin ceramic pearl-white body,
+                // signature champagne-gold anodized tail & nib accent rings, subtle `xiaomi` wordmark
+                barrelMaterial.diffuse.contents = NSColor(red: 0.945, green: 0.948, blue: 0.952, alpha: 1.0)
+                barrelMaterial.normal.intensity = 0.025
+                barrelMaterial.roughness.contents = 0.28
+                barrelMaterial.metalness.contents = 0.02
+                barrelMaterial.clearCoat.contents = 0.14
+                barrelMaterial.clearCoatRoughness.contents = 0.44
+                chromeMaterial.diffuse.contents = NSColor(red: 0.84, green: 0.74, blue: 0.54, alpha: 1.0)
+                chromeMaterial.metalness.contents = 0.94
+                chromeMaterial.roughness.contents = 0.20
+                tailCapMaterial.diffuse.contents = NSColor(red: 0.85, green: 0.75, blue: 0.55, alpha: 1.0)
+                tailCapMaterial.metalness.contents = 0.94
+                tailCapMaterial.roughness.contents = 0.20
+                tailInsertMaterial.diffuse.contents = NSColor(red: 0.91, green: 0.912, blue: 0.92, alpha: 1.0)
+                tailInsertMaterial.metalness.contents = 0.03
+                tailInsertMaterial.roughness.contents = 0.36
+                nibMaterial.diffuse.contents = NSColor(red: 0.89, green: 0.895, blue: 0.905, alpha: 1.0)
+                nibMaterial.metalness.contents = 0.02
+                nibMaterial.roughness.contents = 0.38
+                xiaomiButtonMaterial.diffuse.contents = NSColor(red: 0.925, green: 0.928, blue: 0.935, alpha: 1.0)
+                xiaomiButtonMaterial.metalness.contents = 0.04
+                xiaomiButtonMaterial.roughness.contents = 0.32
+                setStrip(
+                    top: NSColor(red: 0.97, green: 0.972, blue: 0.978, alpha: 1.0),
+                    mid: NSColor(red: 0.925, green: 0.928, blue: 0.935, alpha: 1.0),
+                    bot: NSColor(red: 0.875, green: 0.88, blue: 0.888, alpha: 1.0),
+                    rough: 0.26, metal: 0.02,
+                    wordColor: NSColor(red: 0.56, green: 0.48, blue: 0.34, alpha: 0.74)
+                )
+            }
+
+        case .xiaomiFocusPenBlack:
+            applyXiaomiFocusBlackStyle()
 
         case .xiaomiSmartPen2:
             // Xiaomi Smart Pen (2nd Gen): crisp alabaster matte white + brushed silver rings

@@ -236,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let exportDir = argValue("--export-stylus-pngs") {
             let exporter = Stylus3DView(frame: NSRect(x: 0, y: 0, width: 250, height: 38))
             var okCount = 0
-            for model in StylusModelPreset.allCases where model != .oppoPencil2Pro {
+            for model in StylusModelPreset.allCases {
                 let out = URL(fileURLWithPath: exportDir).appendingPathComponent("\(model.rawValue).png").path
                 if exporter.exportTransparentStylusPNG(model: model, to: out, canvasWidth: 2400) {
                     print("Exported \(out)")
@@ -329,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             if let button = item.button {
-                if let img = NSImage(systemSymbolName: "applepencil.gen2", accessibilityDescription: "PencilBanner") {
+                if let img = NSImage(systemSymbolName: "applepencil.gen2", accessibilityDescription: "PianoPencilBanner") {
                     img.isTemplate = true
                     button.image = img
                 } else {

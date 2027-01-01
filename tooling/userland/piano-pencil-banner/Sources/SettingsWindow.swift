@@ -126,7 +126,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let hasCustom3D = !settings.custom3DModelPath.isEmpty
         custom3DScaleSlider.isEnabled = hasCustom3D
         stylusModelPopup.isEnabled = !hasCustom3D
-        stylusColorControl.isEnabled = !hasCustom3D && settings.stylusModel == .oppoPencil2Pro
+        stylusColorControl.isEnabled = !hasCustom3D && (settings.stylusModel == .xiaomiFocusPenWhite || settings.stylusModel == .oppoPencil2Pro)
         wordmarkField.isEnabled = !hasCustom3D
         updateStylusStatusLabel(for: settings)
 
@@ -379,7 +379,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             stack.addArrangedSubview(makeRow(label: "", control: chk))
         }
 
-        stack.addArrangedSubview(makeHint("提示：隐藏菜单栏图标后，仍可通过命令行 `PencilBanner --settings` 打开本窗口。更换笔身外观请切换到「手写笔」分页。"))
+        stack.addArrangedSubview(makeHint("提示：隐藏菜单栏图标后，仍可通过命令行 `PianoPencilBanner --settings` 打开本窗口。更换笔身外观请切换到「手写笔」分页。"))
         return stack
     }
 
@@ -560,7 +560,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         penSuiteField.widthAnchor.constraint(equalToConstant: 260).isActive = true
         stack.addArrangedSubview(makeRow(label: "Defaults Suite", control: penSuiteField))
 
-        stack.addArrangedSubview(makeHint("常用命令：\n• PencilBanner --list-settings 查看所有可配置项\n• PencilBanner --set blurRadius 2.4 即时生效\n• PencilBanner --reset-settings 恢复默认设置"))
+        stack.addArrangedSubview(makeHint("常用命令：\n• PianoPencilBanner --list-settings 查看所有可配置项\n• PianoPencilBanner --set blurRadius 2.4 即时生效\n• PianoPencilBanner --reset-settings 恢复默认设置"))
         return stack
     }
 
@@ -721,7 +721,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             content = text
         } else {
             content = """
-            请为 macOS 悬浮弹窗项目 PencilBanner 绘制一支【替换为你的手写笔型号】的 2D 透明底素材（RGBA PNG）：
+            请为 macOS 悬浮弹窗项目 PianoPencilBanner 绘制一支【替换为你的手写笔型号】的 2D 透明底素材（RGBA PNG）：
             - 水平放置，笔尾在左，笔尖严格朝右，正交平视无透视畸变
             - 纯透明背景（Alpha=0），禁止白底/灰底/棋盘格，禁止烘焙投影、发光、手部或桌面装饰
             - 紧贴笔身边缘裁切（四周透明留白 ≤ 2%~4%），宽度推荐 1800~2400 px，按真实长径比换算高度
