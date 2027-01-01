@@ -337,13 +337,21 @@ final class CapsuleGlassView: NSView {
 
     private func setupNativeGlassIfNeeded() {
         guard (glassMode == .nativeGlass || glassMode == .crystalGlass), nativeGlassHost == nil else { return }
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: bounds)
-            glass.cornerRadius = bounds.height / 2.0
-            glass.style = .clear
+        if #available(macOS 26.0, *),
+           let glassCls = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+            let glass = glassCls.init(frame: bounds)
+            if glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
+                glass.setValue(Double(bounds.height / 2.0), forKey: "cornerRadius")
+            }
+            if glass.responds(to: NSSelectorFromString("setStyle:")) {
+                // NSGlassEffectView.Style.clear == 1 on macOS 26+/27
+                glass.setValue(1, forKey: "style")
+            }
             let placeholder = NSView(frame: glass.bounds)
             placeholder.wantsLayer = true
-            glass.contentView = placeholder
+            if glass.responds(to: NSSelectorFromString("setContentView:")) {
+                glass.setValue(placeholder, forKey: "contentView")
+            }
             glass.autoresizingMask = [.width, .height]
             addSubview(glass, positioned: .below, relativeTo: nativeRimView)
             nativeGlassHost = glass
@@ -373,10 +381,15 @@ final class CapsuleGlassView: NSView {
     func updateGeometry(for rect: NSRect) {
         let radius = rect.height / 2.0
         contentContainer.frame = rect
-        if #available(macOS 26.0, *), let glass = nativeGlassHost as? NSGlassEffectView {
+        if let glass = nativeGlassHost {
             glass.frame = rect
-            glass.cornerRadius = radius
-            glass.contentView?.frame = glass.bounds
+            if glass.responds(to: NSSelectorFromString("setCornerRadius:")) {
+                glass.setValue(Double(radius), forKey: "cornerRadius")
+            }
+            if glass.responds(to: NSSelectorFromString("contentView")),
+               let contentView = glass.value(forKey: "contentView") as? NSView {
+                contentView.frame = glass.bounds
+            }
         }
 
         CATransaction.begin()
@@ -433,12 +446,7 @@ final class CapsuleGlassView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        let useNative: Bool
-        if #available(macOS 26.0, *), (glassMode == .nativeGlass || glassMode == .crystalGlass), nativeGlassHost is NSGlassEffectView {
-            useNative = true
-        } else {
-            useNative = false
-        }
+        let useNative = (glassMode == .nativeGlass || glassMode == .crystalGlass) && nativeGlassHost != nil
 
         glassClipLayer.isHidden = useNative
         shadowAuraLayer.isHidden = useNative
@@ -454,9 +462,13 @@ final class CapsuleGlassView: NSView {
             nativeRimHost.isHidden = !useCrystalTuning
             nativeBorderLayer.isHidden = !useCrystalTuning
 
-            if !hasSharpBackdrop, #available(macOS 26.0, *), let glass = nativeGlassHost as? NSGlassEffectView {
-                glass.style = .clear
-                glass.tintColor = nil
+            if !hasSharpBackdrop, let glass = nativeGlassHost {
+                if glass.responds(to: NSSelectorFromString("setStyle:")) {
+                    glass.setValue(1, forKey: "style")
+                }
+                if glass.responds(to: NSSelectorFromString("setTintColor:")) {
+                    glass.setValue(nil, forKey: "tintColor")
+                }
                 glass.appearance = isDarkAppearance ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
                 let setVariantSel = NSSelectorFromString("set_variant:")
                 if useCrystalTuning && glass.responds(to: setVariantSel) {
