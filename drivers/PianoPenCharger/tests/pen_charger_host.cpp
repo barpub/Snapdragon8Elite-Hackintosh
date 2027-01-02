@@ -243,7 +243,7 @@ static void testSc96231WireProtocol()
   CHECK(mac.valid);
   char macStr[18] = {};
   formatPenMac(mac, macStr);
-  CHECK(strcmp(macStr, "AA:BB:CC:11:22:33") == 0);
+  CHECK(strcmp(macStr, "AA:BB:CC:11:22:33") == 0);  // privacy-scan: ok (synthetic test fixture)
 
   // Bounds/parameter validation regression tests (GPT-6.3 Astra findings)
   uint8_t dummyBuf[20] = {};
