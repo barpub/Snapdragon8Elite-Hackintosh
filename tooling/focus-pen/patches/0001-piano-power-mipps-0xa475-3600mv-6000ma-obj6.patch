@@ -1,0 +1,236 @@
+From: barpub <barpub@users.noreply.github.com>
+Subject: [PATCH] fix(piano-power): support Xiaomi MiPPS 3.6-11V 6.0A (0xA475) compact PDO & obj #6 5V PPS bootstrap
+
+Applies cleanly on top of upstream mccding/Snapdragon8Elite-Hackintosh without
+modifying tracked upstream files in main (zero upstream sync conflicts).
+See upstream issue #50 and branch fix/mipps-3600mv-6000ma-obj6 (commit f01cd55).
+---
+diff --git a/drivers/PianoPower/ChargeLink.h b/drivers/PianoPower/ChargeLink.h
+index 9d366a6..c49bb13 100644
+--- a/drivers/PianoPower/ChargeLink.h
++++ b/drivers/PianoPower/ChargeLink.h
+@@ -96,14 +96,24 @@ struct MippsPdoBinding {
+   static bool slot(const uint32_t p[3], uint32_t lo, uint32_t hi) {
+     return p[0] == lo && p[1] == hi && p[2] == 3000;
+   }
++  static bool compactShape67w(const PianoMca &m) {
++    return m.pdo[0][0] == 5000 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
++           m.pdo_raw_ma[0] == 6100 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
++           !m.pdo_tail_nonzero;
++  }
++  static bool compactShape66w(const PianoMca &m) {
++    return m.pdo[0][0] == 3600 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
++           m.pdo_raw_ma[0] == 6000 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
++           !m.pdo_tail_nonzero;
++  }
++  static bool compactHighCurrent(const PianoMca &m) {
++    return compactShape67w(m) || compactShape66w(m);
++  }
+   static bool compactShape(const PianoMca &m) {
+     return m.abi_guarded && m.abi == PIANO_MCA_ABI_OS4 && m.pdo_fmt == PIANO_MCA_PDO_FMT_12B_TRIPLET &&
+            piano_mca_has(&m, McaPdos) && m.pdos == 3 && m.value[McaPdos] == 3 &&
+            slot(m.pdo[1], 5000, 5000) && slot(m.pdo[2], 9000, 9000) &&
+-           (slot(m.pdo[0], 5000, 11000) ||
+-            (m.pdo[0][0] == 5000 && m.pdo[0][1] == 11000 && m.pdo[0][2] == 5000 &&
+-             m.pdo_raw_ma[0] == 6100 && m.pdo_raw_ma[1] == 3000 && m.pdo_raw_ma[2] == 3000 &&
+-             !m.pdo_tail_nonzero));
++           (slot(m.pdo[0], 5000, 11000) || compactHighCurrent(m));
+   }
+   static bool compact(const PianoMca &m) {
+     return compactShape(m) &&
+@@ -168,6 +178,13 @@ struct MippsPdoBinding {
+     return pdo1 != 0 && piano_contract_decode(&pdo1, 1, rdo, &d) &&
+            d.protocol == PIANO_CONTRACT_FIXED && d.object == 1 && d.mv == 5000;
+   }
++  static bool pps5vObj6Rdo(const PianoMca &m, uint32_t rdo) {
++    const uint32_t apdo = piano_contract_firmware_pdo_word(m.pdo[0][0], m.pdo[0][1], m.pdo[0][2]);
++    const uint16_t rawMa = compactHighCurrent(m) ? (uint16_t)m.pdo_raw_ma[0] : 0u;
++    PianoContractDecoded d{};
++    return apdo != 0 && piano_contract_compact_decode(apdo, rawMa, rdo, 6u, &d) &&
++           d.protocol == PIANO_CONTRACT_PPS && d.object == 6 && d.mv == 5000;
++  }
+   bool offer(const PianoMca &m, PianoChargeContract &c, uint32_t seq, uint64_t now, bool verified) {
+     if (!link || link != m.links || attach != seq) { *this = MippsPdoBinding{}; return false; }
+     const bool match = verified && compact(m) && c.pdo_fallback && !(c.features & 16u) &&
+@@ -183,11 +200,12 @@ struct MippsPdoBinding {
+       return false;
+     }
+     if (!bound) {
+-      // Initial binding at the measured 5 V bus: accept either the OS4
+-      // vendor bootstrap RDO (object 7) or a valid vSafe5V Fixed RDO (object 1
+-      // matching m.pdo[1], which OS4 keeps on hot-replug after MiPPS succeeds).
++      // Initial binding at the measured 5 V bus: accept the OS4 vendor bootstrap
++      // RDO (object 7), a valid vSafe5V Fixed RDO (object 1 matching m.pdo[1]),
++      // or a verified 6.0 A (3.6-11 V) adapter's 5 V PPS RDO on object 6 (e.g. 0x6301f460).
++      const bool obj6Boot = compactShape66w(m) && pps5vObj6Rdo(m, c.rdo);
+       if (!match || !piano_contract_status_fresh(&c, now) || c.connector_event || !initial ||
+-          (c.rdo != initial && !fixed5vRdo(m, c.rdo)) ||
++          (c.rdo != initial && !fixed5vRdo(m, c.rdo) && !obj6Boot) ||
+           m.value[McaBusVoltage] < 4500000 || m.value[McaBusVoltage] > 5500000) return false;
+       bootstrap = initial; boundMs = now; bound = true;
+     }
+@@ -204,7 +222,7 @@ struct MippsPdoBinding {
+       if (buck9 || cpPps) {
+         observedNine = true;
+         // History of an actual full RDO (>= 2500 mA on object #6), never an authorization to draw it.
+-        if ((buck9 && c.rdo == 0x63038432u && c.ma == 2500) || (cpPps && m.pdo_raw_ma[0] == 6100u))
++        if ((buck9 && c.rdo == 0x63038432u && c.ma == 2500) || (cpPps && compactHighCurrent(m)))
+           observedFull = true;
+       }
+     }
+@@ -212,7 +230,7 @@ struct MippsPdoBinding {
+     uint32_t list[7][3]; sparse(m, list);
+     piano_contract_offer_pdos(&c, list, 7, 1);
+     c.compact_pps = 1;
+-    c.compact_pps_max_ma = (m.pdo_raw_ma[0] == 6100u && verified) ? 6100u : 0u;
++    c.compact_pps_max_ma = (compactHighCurrent(m) && verified) ? (uint16_t)m.pdo_raw_ma[0] : 0u;
+     return true;
+   }
+ };
+@@ -439,13 +457,15 @@ class ChargeLink {
+                   piano_contract_firmware_pdo_word(lo, hi, ma))) continue;
+             if (matches && ma > x.pps9_ma) {
+               // Keep the requested object check: only #6 is evidenced at 9 V.
++              const bool highRaw = MippsPdoBinding::compactHighCurrent(m);
+               x.pps9_ma = compact && ma > 2500 ? 2500 : ma;
+               x.pps9_object = compact ? 6 : uint8_t(i + 1);
+               x.compact_full_history = compact && v.compactFullSeen && !c.connector_event && !c.offer_misses &&
+-                  m.pdo_raw_ma[0] == 6100 && c.mv == 9000 && i == 5 &&
++                  highRaw && c.mv == 9000 && i == 5 &&
+                   ((c.rdo == 0x63038420u && c.ma == 1600) || (c.rdo == 0x63038432u && c.ma == 2500));
+-              x.compact_sampling = compact && v.compactSampling && i == 6 && c.mv == 5000 &&
+-                                   c.rdo == 0x7301f441u && !c.connector_event;
++              x.compact_sampling = compact && v.compactSampling && !c.connector_event && c.mv == 5000 &&
++                  ((i == 6 && c.rdo == 0x7301f441u) ||
++                   (i == 5 && MippsPdoBinding::compactShape66w(m) && MippsPdoBinding::pps5vObj6Rdo(m, c.rdo)));
+             }
+           }
+         }
+@@ -453,10 +473,11 @@ class ChargeLink {
+       // After a thermal withdrawal or SC8541 handback, the selected fixed contract has only
+       // object #1. Reconsider the observed PPS object as a candidate only, after cooling,
+       // with the same live firmware offer and its latch. Also allow initial 5 V 3 A Fixed
+-      // hot-replug RDO (0x1304b12c, c.ma == 3000) on verified 6.1 A MiPPS compact lists.
++      // hot-replug RDO (0x1304b12c, c.ma == 3000) on verified 6.0/6.1 A MiPPS compact lists.
+       // Do not change the current fixed contract or create a second APDO.
++      const bool highRaw = MippsPdoBinding::compactHighCurrent(m);
+       const bool compactHotReplug5v = !v.compactNineSeen && c.ma == 3000 &&
+-          m.pdo_raw_ma[0] == 6100 && MippsPdoBinding::fixed5vRdo(m, c.rdo);
++          highRaw && MippsPdoBinding::fixed5vRdo(m, c.rdo);
+       const bool compactReturn5v = v.compactNineSeen &&
+           ((c.rdo == 0x130280a0u && c.ma == 1600) || MippsPdoBinding::fixed5vRdo(m, c.rdo));
+       if (fixed5 && v.compactPps && (compactReturn5v || compactHotReplug5v) && c.compact_pps && !c.connector_event &&
+@@ -468,15 +489,15 @@ class ChargeLink {
+           (m.value[McaBusVoltage] <= 5500000 || (v.compactAwaiting && m.value[McaBusVoltage] <= 9600000)) &&
+           has(McaPdState) && m.value[McaPdState] == 2 && has(McaVerify) && !m.value[McaVerify] &&
+           has(McaType) && m.value[McaType] == PIANO_MCA_TYPE_PD_PPS &&
+-          c.offer_pdo[6][0] == 5000 && c.offer_pdo[6][1] == 11000 && c.offer_pdo[6][2] == m.pdo[0][2] &&
++          c.offer_pdo[6][0] == m.pdo[0][0] && c.offer_pdo[6][1] == 11000 && c.offer_pdo[6][2] == m.pdo[0][2] &&
+           v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION && v.skin->virtual_valid &&
+           v.skin->virtual_milli_c >= 0 && (v.skin->virtual_milli_c < (thermalHigh ? 44000 : 40000) ||
+-            (v.compactReduced && v.compactFullSeen && m.pdo_raw_ma[0] == 6100 &&
++            (v.compactReduced && v.compactFullSeen && highRaw &&
+              v.skin->virtual_milli_c < (thermalHigh ? 47000 : 44000)))) {
+         // Only nominate the full buck budget after the same cable has held
+-        // an object #6 full RDO (or on fresh verified 6.1 A 5 V 3 A hot-replug).
++        // an object #6 full RDO (or on fresh verified 6.0/6.1 A 5 V 3 A hot-replug).
+         // Policy still checks the live thermal cap, current barrier and new contract.
+-        x.pps9_ma = !v.compactReduced && (v.compactFullSeen || compactHotReplug5v) && m.pdo_raw_ma[0] == 6100 ? 2500 : 1600;
++        x.pps9_ma = !v.compactReduced && (v.compactFullSeen || compactHotReplug5v) && highRaw ? 2500 : 1600;
+         x.pps9_object = 6;
+       }
+       if (fixed5 && has(McaPdState) &&
+diff --git a/drivers/PianoPower/PianoPower.cpp b/drivers/PianoPower/PianoPower.cpp
+index 92e7bad..63c8765 100644
+--- a/drivers/PianoPower/PianoPower.cpp
++++ b/drivers/PianoPower/PianoPower.cpp
+@@ -2122,10 +2122,10 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
+   piano_mca_allow_cp(1, S.cfg.qc3);
+   PianoCpSys &y = S.sys;
+   piano_charge_cp_sys(&fLink.cfg, &fLink.in, &fLink.st, &y);
+-  // MiPPS-verified Xiaomi 67W compact profile advertises 6100 mA raw (clamped to 5000 mA in standard PDO encoding):
++  // MiPPS-verified Xiaomi 66W/67W compact profiles advertise 6000/6100 mA raw (clamped to 5000 mA in standard PDO encoding):
+   // unlock the full 6000 mA SC8541 pump budget only after MiPPS verification and compact-PDO binding.
+   const bool mippsVerified6A = gMipps.verified && gMipps.cleared && !gMipps.error && gMippsPdos.bound &&
+-                               fMca.pdo_raw_ma[0] == 6100u;
++                               MippsPdoBinding::compactHighCurrent(fMca);
+   if (mippsVerified6A && y.src_kind == PIANO_CPS_SRC_PPS && y.apdo_ma < 6000u) y.apdo_ma = 6000u;
+   y.now_ms = now;
+   if (fLink.st.attached && !S.wasAttached) S.attachSeq++;
+diff --git a/drivers/PianoPower/tests/pdo_firmware_host.cpp b/drivers/PianoPower/tests/pdo_firmware_host.cpp
+index 4744344..f101354 100644
+--- a/drivers/PianoPower/tests/pdo_firmware_host.cpp
++++ b/drivers/PianoPower/tests/pdo_firmware_host.cpp
+@@ -75,7 +75,7 @@ struct Bench {
+     put(McaBusVoltage, int32_t(bus * 1000)); put(McaBusCurrent, int32_t(icl * 1000));
+     put(McaType, pd ? type : PIANO_CHG_T_SDP); put(McaIcl, int32_t(icl)); put(McaChargeEnable, int32_t(enable));
+     if (fwN == 3 && fw[0][2] == 5000 && fw[0][1] == 11000) {
+-      put(McaPdVerified, 1); m.pdo_raw_ma[0] = 6100; m.pdo_raw_ma[1] = m.pdo_raw_ma[2] = 3000;
++      put(McaPdVerified, 1); m.pdo_raw_ma[0] = (fw[0][0] == 3600) ? 6000 : 6100; m.pdo_raw_ma[1] = m.pdo_raw_ma[2] = 3000;
+     }
+     put(McaTermVolt, 5200); put(McaVerify, verify); put(McaTbat, 30); put(McaPdState, fwReady && pd ? 2 : 1); put(McaLpd, 0);
+     if (mcaPdos && pd) {
+@@ -1041,11 +1041,63 @@ static void relinkVerification() {
+   CHECK(b.binding.needsRelinkReset(replug));
+ }
+ 
++static void compactOs4Pps66wObj6() {
++  // Live Xiaomi MiPPS adapter 0xA475 capture on OS4 ADSP:
++  // McaPDO1 = {3600, 11000, 5000} (raw 6000 mA), McaPDO2 = {5000, 5000, 3000}, McaPDO3 = {9000, 9000, 3000},
++  // initial 5 V PPS bootstrap RDO = 0x6301f460 (object #6, 5000 mV @ 4800 mA).
++  Bench b(true, 2, true);
++  piano_mca_set_abi(&b.m, PIANO_MCA_ABI_OS4, PIANO_MCA_PDO_FMT_12B_TRIPLET);
++  b.mcaPdos = true; b.fwN = 2; b.fw[1][2] = 3000; b.mippsPending = true;
++  b.skin.version = PIANO_SKIN_TEMPS_VERSION; b.skin.virtual_valid = 1; b.skin.virtual_milli_c = 30000;
++  b.link.cfg.hv_caps = 1;
++  piano_mca_allow_fast(&b.m, 1, 0);
++  for (unsigned i = 0; i < 4; ++i) b.tick();
++  b.binding.begin(b.m, b.contract, 1, b.now);
++  CHECK(b.binding.link == 1 && !b.binding.bound && !b.voltageRequests);
++
++  b.mippsPending = false; b.type = PIANO_CHG_T_PPS;
++  b.fwN = 3;
++  b.fw[0][0] = 3600; b.fw[0][1] = 11000; b.fw[0][2] = 5000;
++  b.fw[1][0] = 5000; b.fw[1][1] = 5000;  b.fw[1][2] = 3000;
++  b.fw[2][0] = 9000; b.fw[2][1] = 9000;  b.fw[2][2] = 3000;
++  b.rdo = 0x6301f460u;
++  b.tick();
++  CHECK(!b.contract.valid && !b.voltageRequests);
++
++  // Negative controls: unverified, mismatched raw current, non-5V obj6 RDO, wrong object must be rejected.
++  for (unsigned i = 0; i < 5; ++i) {
++    auto m = b.m; auto c = b.contract; auto map = b.binding;
++    if (i == 0) m.value[McaPdVerified] = 0;
++    if (i == 1) m.pdo_raw_ma[0] = 5900;
++    if (i == 2) m.pdo_tail_nonzero = 1;
++    if (i == 3) c.rdo = 0x63038432u; // 9 V obj #6 at 5 V bus must not bootstrap
++    if (i == 4) c.rdo = 0x5301f460u; // object #5 is not valid
++    CHECK(!map.offer(m, c, 1, b.now, true) && !map.bound);
++  }
++
++  CHECK(b.binding.offer(b.m, b.contract, 1, b.now, true));
++  CHECK(b.contract.compact_pps == 1 && b.contract.compact_pps_max_ma == 6000u);
++  b.observe(); b.fill();
++  CHECK(b.contract.valid && b.contract.protocol == PIANO_CONTRACT_PPS &&
++        b.contract.object == 6 && b.contract.mv == 5000 && b.contract.ma == 4800 &&
++        b.contract.source_ma == 6000);
++  CHECK(b.link.in.pps9_object == 6 && b.link.in.pps9_ma == 2500);
++
++  // SC8541 charge-pump PPS RDO on object #6 (8840 mV @ 5000 mA) decodes cleanly up to 6000 mA.
++  Bench cp = b;
++  cp.rdo = (6u << 28) | ((8840u / 20u) << 9) | (5000u / 50u);
++  cp.observe();
++  CHECK(cp.contract.valid && cp.contract.protocol == PIANO_CONTRACT_PPS &&
++        cp.contract.object == 6 && cp.contract.mv == 8840 && cp.contract.ma == 5000 &&
++        cp.contract.source_ma == 6000);
++}
++
+ int main() {
+   compactOs4Pps(false);
+   compactOs4Pps(true);
+   compactOs4Pps(true, true);
+   compactOs4Pps(false, true);
++  compactOs4Pps66wObj6();
+   relinkVerification();
+   ladderOrder();
+   pcUsbFixed5vEmptyMcaList();

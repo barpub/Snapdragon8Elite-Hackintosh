@@ -80,6 +80,29 @@ jobs:
           '
           sh -n /tmp/init.focuspen
 
+      - name: Verify zero-conflict MiPPS 0xA475 fast-charge patch & PianoPower host tests
+        run: |
+          WT="/tmp/mipps-patch-wt"
+          rm -rf "$WT"
+          git worktree add --detach "$WT" HEAD
+          trap 'git worktree remove --force "$WT" 2>/dev/null || rm -rf "$WT"' EXIT
+          for p in tooling/focus-pen/patches/*.patch; do
+            echo "Checking overlay patch: $p"
+            git -C "$WT" apply --check "$PWD/$p"
+            git -C "$WT" apply "$PWD/$p"
+          done
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I "$WT/drivers/PianoPower" -I "$WT/drivers/include" \
+            -c "$WT/drivers/PianoPower/ChargePolicy.c" -o /tmp/ChargePolicy.o
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I "$WT/drivers/PianoPower" -I "$WT/drivers/include" \
+            -c "$WT/drivers/PianoPower/PianoMca.c" -o /tmp/PianoMca.o
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            -I "$WT/drivers/PianoPower" -I "$WT/drivers/include" \
+            "$WT/drivers/PianoPower/tests/pdo_firmware_host.cpp" \
+            /tmp/ChargePolicy.o /tmp/PianoMca.o -o /tmp/pdo_firmware_host
+          /tmp/pdo_firmware_host
+
       - name: Compile and run PianoTouch StylusHidModel C++20 host tests
         run: |
           c++ -std=c++20 -Wall -Wextra -Werror \
