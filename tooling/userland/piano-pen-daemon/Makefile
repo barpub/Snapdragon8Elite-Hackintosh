@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local/bin
 PLIST := org.piano.pen.daemon.plist
 AGENTS := $(HOME)/Library/LaunchAgents
 
-FRAMEWORKS := -framework Foundation -framework CoreBluetooth -framework IOBluetooth -framework IOKit
+FRAMEWORKS := -framework Foundation -framework CoreBluetooth -framework IOBluetooth -framework IOKit -framework ApplicationServices -framework CoreGraphics
 CFLAGS := -fobjc-arc -O2 -Wall -Wextra -Werror
 
 .PHONY: all build install uninstall clean status

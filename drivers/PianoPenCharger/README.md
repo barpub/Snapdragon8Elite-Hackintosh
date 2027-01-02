@@ -37,9 +37,16 @@ Publishes dictionary property `PenCharger` on service `PianoPenCharger`, directl
 - `piano-pen-charger-poll=MS` — Polling interval (`50..1000`, default `200`)
 - `piano-pen-charger-hall-active-high=1` — Invert Hall sensor polarity if needed during bring-up
 
+## Stylus DSP & Protocol Helpers (`StylusThpDecoder.h`)
+
+- Pure-integer, freestanding NT36532E 5192-byte THP stylus decoder (centroid, tilt, verified Xiaomi parallax LUT, jitter lock).
+- Dual pen model pressure normalization (`P81c` `0x5081` `0..16383` and `M80p` `0x4D80` `0..8191`), configurable 9-knot pressure curve LUT, `ZERO_HOVER` hysteresis, optional 256-slot 54 px electrode grid periodic error compensator, and BLE HOGP Report Map repair + Report 2/5/6 parsers (protocol constants adapted from MIT-licensed `Allenwdk/XiaomiFocusPenPro-WoA` and `PianoPen Native contributors`).
+
 ## Host Tests
 
 ```bash
 c++ -std=c++20 -Wall -Wextra -Werror -I drivers/PianoPenCharger \
   drivers/PianoPenCharger/tests/pen_charger_host.cpp -o /tmp/pen_charger_host && /tmp/pen_charger_host
+c++ -std=c++20 -Wall -Wextra -Werror -I drivers/PianoPenCharger \
+  drivers/PianoPenCharger/tests/stylus_thp_host.cpp -o /tmp/stylus_thp_host && /tmp/stylus_thp_host
 ```

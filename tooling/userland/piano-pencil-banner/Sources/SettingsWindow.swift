@@ -62,6 +62,27 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let spinTurnsLabel = NSTextField(labelWithString: "")
     private let percentRollCheck = NSButton(checkboxWithTitle: "启用电量数字滚动过渡", target: nil, action: nil)
 
+    // Controls — Focus Pen Gestures & Haptics (org.piano.pen.config + org.piano.pen.command)
+    private let penLiveStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let squeezeEnableCheck = NSButton(checkboxWithTitle: "启用轻捏手势（5C）", target: nil, action: nil)
+    private let doubleTapEnableCheck = NSButton(checkboxWithTitle: "启用双击笔杆（5F）", target: nil, action: nil)
+    private let slideEnableCheck = NSButton(checkboxWithTitle: "启用笔杆上下滑（63）", target: nil, action: nil)
+    private let hapticsEnableCheck = NSButton(checkboxWithTitle: "笔身触觉震动 (5A/5E Pro)", target: nil, action: nil)
+    private let twistImuCheck = NSButton(checkboxWithTitle: "IMU 扭转上报 (5B Pro)", target: nil, action: nil)
+    private let squeezeLevelSlider = NSSlider()
+    private let squeezeLevelLabel = NSTextField(labelWithString: "")
+    private let squeezeLongSlider = NSSlider()
+    private let squeezeLongLabel = NSTextField(labelWithString: "")
+    private let hapticLevelSlider = NSSlider()
+    private let hapticLevelLabel = NSTextField(labelWithString: "")
+    private let writeTexturePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let actionDoubleTapPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let actionSwipeUpPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let actionSwipeDownPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let actionSqueezePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let actionSqueezeLongPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let penCmdStatusLabel = NSTextField(wrappingLabelWithString: "")
+
     // Controls — Advanced
     private let ioServiceField = NSTextField()
     private let penSuiteField = NSTextField()
@@ -80,7 +101,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.onClose = onClose
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 536, height: 556),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 592),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -168,6 +189,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         ioServiceField.stringValue = settings.ioServiceName
         penSuiteField.stringValue = settings.penDefaultsSuite
+        syncPenConfigControls()
 
         // Sync preset dropdown to match current settings (or show custom)
         let matchingPreset = BannerPreset.all.first { preset in
@@ -199,6 +221,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         tabView.addTabViewItem(makeTab(title: "常规", view: buildGeneralTab()))
         tabView.addTabViewItem(makeTab(title: "手写笔", view: buildStylusTab()))
+        tabView.addTabViewItem(makeTab(title: "手势与触觉", view: buildPenControlTab()))
         tabView.addTabViewItem(makeTab(title: "玻璃", view: buildGlassTab()))
         tabView.addTabViewItem(makeTab(title: "位置与动画", view: buildLayoutMotionTab()))
         tabView.addTabViewItem(makeTab(title: "高级", view: buildAdvancedTab()))
@@ -542,6 +565,246 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         percentRollCheck.action = #selector(controlChanged(_:))
         stack.addArrangedSubview(makeRow(label: "", control: percentRollCheck))
         return stack
+    }
+
+    private static let penActionOptions: [(id: String, title: String)] = [
+        ("none", "无动作"),
+        ("undo", "撤销 (⌘Z)"),
+        ("redo", "重做 (⇧⌘Z)"),
+        ("screenshot", "区域截屏 (⇧⌘4)"),
+        ("copy", "复制 (⌘C)"),
+        ("paste", "粘贴 (⌘V)"),
+        ("mission_control", "调度中心"),
+        ("escape", "取消 / Esc")
+    ]
+
+    private static let writeTextureOptions: [String] = [
+        "关闭 (0)", "铅笔纹理 (1)", "橡皮纹理 (2)", "圆珠笔纹理 (3)", "钢笔纹理 (4)"
+    ]
+
+    private func configureActionPopup(_ popup: NSPopUpButton) {
+        popup.removeAllItems()
+        for item in Self.penActionOptions {
+            popup.addItem(withTitle: item.title)
+        }
+        popup.target = self
+        popup.action = #selector(penConfigChanged(_:))
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: 148).isActive = true
+    }
+
+    private func selectActionPopup(_ popup: NSPopUpButton, actionId: String) {
+        let idx = Self.penActionOptions.firstIndex { $0.id == actionId } ?? 0
+        popup.selectItem(at: idx)
+    }
+
+    private func selectedActionId(_ popup: NSPopUpButton) -> String {
+        let idx = popup.indexOfSelectedItem
+        if idx >= 0 && idx < Self.penActionOptions.count {
+            return Self.penActionOptions[idx].id
+        }
+        return "none"
+    }
+
+    private func buildPenControlTab() -> NSView {
+        let stack = makeFormStack()
+        stack.spacing = 8
+
+        penLiveStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .regular)
+        penLiveStatusLabel.textColor = .secondaryLabelColor
+        penLiveStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        penLiveStatusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 468).isActive = true
+        stack.addArrangedSubview(penLiveStatusLabel)
+
+        for chk in [squeezeEnableCheck, doubleTapEnableCheck, slideEnableCheck, hapticsEnableCheck, twistImuCheck] {
+            chk.target = self
+            chk.action = #selector(penConfigChanged(_:))
+        }
+        let rowChk1 = NSStackView(views: [squeezeEnableCheck, doubleTapEnableCheck, slideEnableCheck])
+        rowChk1.orientation = .horizontal
+        rowChk1.spacing = 10
+        stack.addArrangedSubview(rowChk1)
+
+        let rowChk2 = NSStackView(views: [hapticsEnableCheck, twistImuCheck])
+        rowChk2.orientation = .horizontal
+        rowChk2.spacing = 12
+        stack.addArrangedSubview(rowChk2)
+
+        squeezeLevelSlider.numberOfTickMarks = 5
+        squeezeLevelSlider.allowsTickMarkValuesOnly = true
+        let sqWrap = configureSlider(squeezeLevelSlider, min: 0, max: 4, valueLabel: squeezeLevelLabel)
+        squeezeLevelSlider.isContinuous = false
+        squeezeLevelSlider.action = #selector(penConfigChanged(_:))
+        stack.addArrangedSubview(makeRow(label: "轻捏力度档位", control: sqWrap))
+
+        let sqLongWrap = configureSlider(squeezeLongSlider, min: 1.0, max: 6.0, valueLabel: squeezeLongLabel)
+        squeezeLongSlider.isContinuous = false
+        squeezeLongSlider.action = #selector(penConfigChanged(_:))
+        stack.addArrangedSubview(makeRow(label: "长捏触发时长", control: sqLongWrap))
+
+        hapticLevelSlider.numberOfTickMarks = 6
+        hapticLevelSlider.allowsTickMarkValuesOnly = true
+        let hapWrap = configureSlider(hapticLevelSlider, min: 0, max: 5, valueLabel: hapticLevelLabel)
+        hapticLevelSlider.isContinuous = false
+        hapticLevelSlider.action = #selector(penConfigChanged(_:))
+        stack.addArrangedSubview(makeRow(label: "震动强度", control: hapWrap))
+
+        writeTexturePopup.removeAllItems()
+        for t in Self.writeTextureOptions { writeTexturePopup.addItem(withTitle: t) }
+        writeTexturePopup.target = self
+        writeTexturePopup.action = #selector(penConfigChanged(_:))
+        writeTexturePopup.translatesAutoresizingMaskIntoConstraints = false
+        writeTexturePopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        stack.addArrangedSubview(makeRow(label: "书写触觉纹理", control: writeTexturePopup))
+
+        for popup in [actionDoubleTapPopup, actionSwipeUpPopup, actionSwipeDownPopup, actionSqueezePopup, actionSqueezeLongPopup] {
+            configureActionPopup(popup)
+        }
+        let actRow1 = NSStackView(views: [
+            NSTextField(labelWithString: "双击:"), actionDoubleTapPopup,
+            NSTextField(labelWithString: "轻捏:"), actionSqueezePopup
+        ])
+        actRow1.orientation = .horizontal
+        actRow1.alignment = .centerY
+        actRow1.spacing = 6
+        stack.addArrangedSubview(actRow1)
+
+        let actRow2 = NSStackView(views: [
+            NSTextField(labelWithString: "上滑:"), actionSwipeUpPopup,
+            NSTextField(labelWithString: "下滑:"), actionSwipeDownPopup
+        ])
+        actRow2.orientation = .horizontal
+        actRow2.alignment = .centerY
+        actRow2.spacing = 6
+        stack.addArrangedSubview(actRow2)
+
+        let actRow3 = NSStackView(views: [
+            NSTextField(labelWithString: "长捏:"), actionSqueezeLongPopup
+        ])
+        actRow3.orientation = .horizontal
+        actRow3.alignment = .centerY
+        actRow3.spacing = 6
+        stack.addArrangedSubview(actRow3)
+
+        let tickBtn = NSButton(title: "测试短震", target: self, action: #selector(handlePenHapticTest))
+        tickBtn.bezelStyle = .rounded
+        let findBtn = NSButton(title: "查找笔长震 (1s)", target: self, action: #selector(handlePenFindBuzz))
+        findBtn.bezelStyle = .rounded
+        let repairBtn = NSButton(title: "重连 / 跨系统修复", target: self, action: #selector(handlePenRepairBle))
+        repairBtn.bezelStyle = .rounded
+        let btnRow = NSStackView(views: [tickBtn, findBtn, repairBtn])
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 8
+        stack.addArrangedSubview(makeRow(label: "设备联动", control: btnRow))
+
+        penCmdStatusLabel.font = NSFont.systemFont(ofSize: 11.0)
+        penCmdStatusLabel.textColor = .secondaryLabelColor
+        penCmdStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        penCmdStatusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 468).isActive = true
+        penCmdStatusLabel.stringValue = "提示：若从 HyperOS 切回 macOS 后未识别笔 MAC，请先插上外接充电器再吸附磁吸位 2–3 秒后点「重连 / 跨系统修复」。"
+        stack.addArrangedSubview(penCmdStatusLabel)
+        return stack
+    }
+
+    private func syncPenConfigControls() {
+        let stateDomain = settings.penDefaultsSuite.isEmpty ? "org.piano.pen" : settings.penDefaultsSuite
+        let state = UserDefaults(suiteName: stateDomain)
+        let model = state?.string(forKey: "PenModel") ?? "未知"
+        let pmax = state?.integer(forKey: "PressureMax") ?? 0
+        let fw = state?.string(forKey: "Firmware") ?? "-"
+        let connected = state?.bool(forKey: "Connected") ?? false
+        let radioOk = state?.bool(forKey: "RadioInitOK") ?? false
+        let pmaxDesc = pmax > 0 ? "\(pmax)" : "-"
+        penLiveStatusLabel.stringValue = "当前状态：型号 \(model) | 压感量程 \(pmaxDesc) | 固件 \(fw) | BLE \(connected ? "已连" : "未连") | 120Hz 初始化 \(radioOk ? "就绪" : "待机")"
+
+        let cfg = UserDefaults.standard.persistentDomain(forName: "org.piano.pen.config") ?? [:]
+        let sqEn = (cfg["SqueezeEnable"] as? NSNumber)?.boolValue ?? true
+        let dtEn = (cfg["DoubleTapEnable"] as? NSNumber)?.boolValue ?? true
+        let slEn = (cfg["SlideEnable"] as? NSNumber)?.boolValue ?? true
+        let hapEn = (cfg["HapticsEnabled"] as? NSNumber)?.boolValue ?? true
+        let imuEn = (cfg["TwistImuEnable"] as? NSNumber)?.boolValue ?? false
+        let sqLvl = min(4, max(0, (cfg["SqueezeLevel"] as? NSNumber)?.intValue ?? 2))
+        let sqLong = min(6.0, max(1.0, (cfg["SqueezeLongSeconds"] as? NSNumber)?.doubleValue ?? 3.0))
+        let hapLvl = min(5, max(0, (cfg["HapticLevel"] as? NSNumber)?.intValue ?? 3))
+        let tex = min(4, max(0, (cfg["WriteTexture"] as? NSNumber)?.intValue ?? 0))
+
+        squeezeEnableCheck.state = sqEn ? .on : .off
+        doubleTapEnableCheck.state = dtEn ? .on : .off
+        slideEnableCheck.state = slEn ? .on : .off
+        hapticsEnableCheck.state = hapEn ? .on : .off
+        twistImuCheck.state = imuEn ? .on : .off
+
+        let sqThresholds = [300, 450, 600, 750, 900]
+        squeezeLevelSlider.integerValue = sqLvl
+        squeezeLevelLabel.stringValue = "档\(sqLvl + 1) (\(sqThresholds[sqLvl]))"
+        squeezeLongSlider.doubleValue = sqLong
+        squeezeLongLabel.stringValue = String(format: "%.1f s", sqLong)
+        hapticLevelSlider.integerValue = hapLvl
+        hapticLevelLabel.stringValue = "\(hapLvl) / 5"
+        writeTexturePopup.selectItem(at: tex)
+
+        selectActionPopup(actionDoubleTapPopup, actionId: (cfg["ActionDoubleTap"] as? String) ?? "undo")
+        selectActionPopup(actionSwipeUpPopup, actionId: (cfg["ActionSwipeUp"] as? String) ?? "none")
+        selectActionPopup(actionSwipeDownPopup, actionId: (cfg["ActionSwipeDown"] as? String) ?? "none")
+        selectActionPopup(actionSqueezePopup, actionId: (cfg["ActionSqueeze"] as? String) ?? "none")
+        selectActionPopup(actionSqueezeLongPopup, actionId: (cfg["ActionSqueezeLong"] as? String) ?? "screenshot")
+    }
+
+    private func postDaemonCommand(_ cmd: String, userInfo: [AnyHashable: Any]? = nil) {
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("org.piano.pen.command"),
+            object: cmd,
+            userInfo: userInfo,
+            deliverImmediately: true
+        )
+    }
+
+    @objc private func penConfigChanged(_ sender: Any?) {
+        guard !isUpdatingControls else { return }
+        let sqLvl = min(4, max(0, squeezeLevelSlider.integerValue))
+        let sqLong = min(6.0, max(1.0, squeezeLongSlider.doubleValue))
+        let hapLvl = min(5, max(0, hapticLevelSlider.integerValue))
+        let tex = min(4, max(0, writeTexturePopup.indexOfSelectedItem))
+
+        var d = UserDefaults.standard.persistentDomain(forName: "org.piano.pen.config") ?? [:]
+        d["SqueezeEnable"] = (squeezeEnableCheck.state == .on)
+        d["DoubleTapEnable"] = (doubleTapEnableCheck.state == .on)
+        d["SlideEnable"] = (slideEnableCheck.state == .on)
+        d["HapticsEnabled"] = (hapticsEnableCheck.state == .on)
+        d["TwistImuEnable"] = (twistImuCheck.state == .on)
+        d["SqueezeLevel"] = sqLvl
+        d["SqueezeLongSeconds"] = sqLong
+        d["HapticLevel"] = hapLvl
+        d["WriteTexture"] = tex
+        d["ActionDoubleTap"] = selectedActionId(actionDoubleTapPopup)
+        d["ActionSwipeUp"] = selectedActionId(actionSwipeUpPopup)
+        d["ActionSwipeDown"] = selectedActionId(actionSwipeDownPopup)
+        d["ActionSqueeze"] = selectedActionId(actionSqueezePopup)
+        d["ActionSqueezeLong"] = selectedActionId(actionSqueezeLongPopup)
+        UserDefaults.standard.setPersistentDomain(d, forName: "org.piano.pen.config")
+        UserDefaults.standard.synchronize()
+
+        isUpdatingControls = true
+        syncPenConfigControls()
+        isUpdatingControls = false
+
+        postDaemonCommand("apply-config")
+        penCmdStatusLabel.stringValue = "已保存并通知 piano-pen-daemon 下发最新 FE11 配置。"
+    }
+
+    @objc private func handlePenHapticTest() {
+        postDaemonCommand("haptic-tick", userInfo: ["pattern": "short"])
+        penCmdStatusLabel.stringValue = "已发送短震测试指令（5E 02 03 FF，需笔已蓝牙连接且为 Pro 型号）。"
+    }
+
+    @objc private func handlePenFindBuzz() {
+        postDaemonCommand("find-pen")
+        penCmdStatusLabel.stringValue = "已发送查找笔长震指令（60 01 01，约 1.2 秒后自动停止）。"
+    }
+
+    @objc private func handlePenRepairBle() {
+        postDaemonCommand("repair-ble")
+        penCmdStatusLabel.stringValue = "已触发蓝牙重连/修复；若 SC96231 未识别笔，请插上外接电源再吸附磁吸位 2–3 秒。"
     }
 
     private func buildAdvancedTab() -> NSView {

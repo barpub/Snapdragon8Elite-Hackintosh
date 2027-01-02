@@ -353,6 +353,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previewItem.target = self
         menu.addItem(previewItem)
 
+        let findPenItem = NSMenuItem(title: "查找触控笔（长震）", action: #selector(menuFindPen), keyEquivalent: "")
+        findPenItem.target = self
+        menu.addItem(findPenItem)
+
+        let repairBleItem = NSMenuItem(title: "重连 / 修复触控笔配对", action: #selector(menuRepairBle), keyEquivalent: "")
+        repairBleItem.target = self
+        menu.addItem(repairBleItem)
+
         let presetMenu = NSMenu()
         for preset in BannerPreset.all {
             let pi = NSMenuItem(title: preset.displayName, action: #selector(menuSelectPreset(_:)), keyEquivalent: "")
@@ -427,6 +435,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuPreviewCharging() {
         banner.show(state: makeDemoState(kind: "live"))
         updatePollCadence()
+    }
+
+    @objc private func menuFindPen() {
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("org.piano.pen.command"),
+            object: "find-pen",
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    @objc private func menuRepairBle() {
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("org.piano.pen.command"),
+            object: "repair-ble",
+            userInfo: nil,
+            deliverImmediately: true
+        )
     }
 
     @objc private func menuSelectPreset(_ sender: NSMenuItem) {

@@ -10,6 +10,7 @@ name: Focus Pen CI & Artifacts
 on:
   push:
     branches:
+      - "main"
       - "feat/xiaomi-focus-pen"
   pull_request:
     branches:
